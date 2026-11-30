@@ -1,16 +1,16 @@
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'windows-task.ps1')
 $data = Join-Path $env:LOCALAPPDATA 'CopilotProxy'
 $configPath = Join-Path $data 'installation.json'
 if (-not (Test-Path -LiteralPath $configPath)) { throw 'This proxy is not installed.' }
 $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
 if ($config.sourceDir -ne $PSScriptRoot) { throw 'Another installation owns this configuration.' }
+$task = Get-ScheduledTask -TaskName $config.taskName -ErrorAction SilentlyContinue
+if ($task -and -not (Test-ProxyTaskOwnership $task)) { throw 'The startup task no longer belongs to this installation.' }
 if (Test-Path -LiteralPath (Join-Path $data 'desktop-integration.json')) {
     & (Join-Path $PSScriptRoot 'configure-desktop.ps1') -Remove
 }
-$task = Get-ScheduledTask -TaskName $config.taskName -ErrorAction SilentlyContinue
 if ($task) {
-    $expected = '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -WindowStyle Hidden -File "' + (Join-Path $PSScriptRoot 'run.ps1') + '"'
-    if ($task.Actions.Arguments -notcontains $expected) { throw 'The startup task no longer belongs to this installation.' }
     $null = Disable-ScheduledTask -TaskName $config.taskName
     Stop-ScheduledTask -TaskName $config.taskName
     Unregister-ScheduledTask -TaskName $config.taskName -Confirm:$false

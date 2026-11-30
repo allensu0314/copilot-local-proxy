@@ -1,6 +1,7 @@
 param([ValidateRange(1024, 65535)][int]$Port = 39117, [switch]$Desktop)
 $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'Run this installer with pwsh.exe (PowerShell 7).' }
+. (Join-Path $PSScriptRoot 'windows-task.ps1')
 $data = Join-Path $env:LOCALAPPDATA 'CopilotProxy'
 $profilePath = Join-Path $env:USERPROFILE '.codex\copilot-local.config.toml'
 $taskName = 'CopilotProxy'
@@ -12,8 +13,11 @@ $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $sid = $identity.User.Value
 Write-Output 'Checking existing startup and client integration...'
 $existingTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-if ($existingTask -and $existingTask.Actions.Arguments -notcontains ('-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -WindowStyle Hidden -File "' + (Join-Path $PSScriptRoot 'run.ps1') + '"')) {
+if ($existingTask -and -not (Test-ProxyTaskOwnership $existingTask)) {
     throw 'A different CopilotProxy scheduled task already exists; refusing to replace it.'
+}
+if (-not (Test-Path -LiteralPath $proxyTaskLauncher -PathType Leaf)) {
+    throw 'Windows Script Host (wscript.exe) is required for console-free startup.'
 }
 if ((Test-Path -LiteralPath $profilePath) -and -not (Get-Content -LiteralPath $profilePath -Raw).StartsWith($marker)) {
     throw 'An unmanaged copilot-local Codex profile already exists; refusing to overwrite it.'
@@ -93,7 +97,7 @@ if (($userPath -split ';') -notcontains $bin) {
     [Environment]::SetEnvironmentVariable('Path', (([string]$userPath).TrimEnd(';') + ';' + $bin).TrimStart(';'), 'User')
 }
 
-$action = New-ScheduledTaskAction -Execute $powershell -Argument ('-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -WindowStyle Hidden -File "' + (Join-Path $PSScriptRoot 'run.ps1') + '"') -WorkingDirectory $PSScriptRoot
+$action = New-ScheduledTaskAction -Execute $proxyTaskLauncher -Argument ($proxyTaskArguments + ' "' + $powershell + '"') -WorkingDirectory $PSScriptRoot
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $sid
 $watchdog = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
 $principal = New-ScheduledTaskPrincipal -UserId $sid -LogonType Interactive -RunLevel Limited
@@ -109,10 +113,13 @@ for ($attempt = 0; $attempt -lt 30; $attempt++) {
         $workerId = [int](Get-Content -LiteralPath (Join-Path $data 'worker.pid') -Raw).Trim()
         $worker = Get-CimInstance Win32_Process -Filter "ProcessId = $workerId"
         $supervisor = if ($worker) { Get-CimInstance Win32_Process -Filter "ProcessId = $($worker.ParentProcessId)" }
+        $launcher = if ($supervisor) { Get-CimInstance Win32_Process -Filter "ProcessId = $($supervisor.ParentProcessId)" }
         $listener = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop
         if ($health.service -eq 'copilot-proxy' -and $health.status -eq 'ok' -and
             $worker.ExecutablePath -eq $nodePath -and $listener.OwningProcess -eq $workerId -and
-            $supervisor.CommandLine.Contains((Join-Path $PSScriptRoot 'run.ps1'))) {
+            $supervisor.ExecutablePath -eq $powershell -and
+            $launcher.ExecutablePath -eq $proxyTaskLauncher -and
+            $launcher.CommandLine.Contains((Join-Path $PSScriptRoot 'run-hidden.js'))) {
             $ready = $true
             break
         }

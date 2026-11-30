@@ -11,6 +11,31 @@ import { providerConfiguration } from './manage.mjs';
 
 const execute = promisify(execFile);
 
+test('Windows task launcher runs the supervisor without a visible console and preserves its exit status',
+  { skip: process.platform !== 'win32' }, async () => {
+    const root = await mkdtemp(join(tmpdir(), 'copilot-proxy hidden task '));
+    try {
+      await writeFile(join(root, 'run.ps1'), [
+        'param([switch]$StopWithLauncher)',
+        "$ErrorActionPreference = 'Stop'",
+        "Add-Type -Name Console -Namespace Probe -MemberDefinition @'",
+        '[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();',
+        '[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);',
+        "'@",
+        'if (-not $StopWithLauncher) { exit 92 }',
+        'if ([Probe.Console]::IsWindowVisible([Probe.Console]::GetConsoleWindow())) { exit 91 }',
+        'exit 23',
+      ].join('\r\n'));
+      const wscript = join(process.env.SystemRoot, 'System32', 'wscript.exe');
+      const powershell = join(process.env.ProgramFiles, 'PowerShell', '7', 'pwsh.exe');
+      await assert.rejects(execute(wscript, ['//B', '//NoLogo', '//E:JScript', resolve('run-hidden.js'), powershell],
+        { cwd: root, timeout: 15_000 }), error => {
+        assert.equal(error.code, 23);
+        return true;
+      });
+    } finally { await rm(root, { recursive: true, maxRetries: 5, retryDelay: 100 }); }
+  });
+
 test('installed Codex recovers connection and early stream failures and surfaces exhausted recovery',
   { skip: process.platform !== 'win32' }, async t => {
     const powershell = join(process.env.ProgramFiles, 'PowerShell', '7', 'pwsh.exe');

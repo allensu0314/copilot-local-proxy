@@ -143,9 +143,9 @@ No Chat Completions conversion, WebSocket bridge, or server-side tools.
 
 ## Install / reinstall
 
-This Windows installer requires Node 22+, PowerShell 7, the installed Codex client (0.134+ profile format
-and command-backed provider authentication), and a stored `gh` login whose
-account is entitled to Copilot:
+This Windows installer requires Node 22+, PowerShell 7, Windows Script Host,
+the installed Codex client (0.134+ profile format and command-backed provider
+authentication), and a stored `gh` login whose account is entitled to Copilot:
 
 ```powershell
 npm test
@@ -157,7 +157,9 @@ Scheduler task, **CopilotProxy**, with an interactive sign-in trigger and no
 elevation. After reboot, it starts **after this user signs in**, not before.
 It starts immediately on installation, runs on battery, and has no execution
 time limit. A small hidden PowerShell supervisor restarts a failed Node worker
-after 2-60 seconds. A native one-minute repeating trigger also restarts a
+after 2-60 seconds. Windows Script Host starts the supervisor without a visible
+console. Reinstall from this checkout to migrate an older task to the new
+launcher. A native one-minute repeating trigger also restarts a
 missing supervisor, including after a force-kill; overlapping starts are ignored.
 The task's failure-restart policy is an additional safeguard.
 The task explicitly uses normal scheduling priority (4). Windows' default
