@@ -337,18 +337,21 @@ async function* responseEvents(body, { signal, heartbeatMs, state, deferPrefix =
 export function createProxy({
   localToken, getProviderToken, fetchImpl = fetch, log = () => {},
   maxBodyBytes = 16 * 1024 * 1024, maxConcurrent = 4, timeoutMs = 600_000,
-  heartbeatMs = 15_000,
+  maxQueued = 8, queueTimeoutMs = 15_000, heartbeatMs = 15_000,
   connectionRetryDelaysMs = [250, 1_000, 4_000, 10_000, 20_000],
 }) {
   if (typeof localToken !== 'string' || localToken.length < 32) throw new Error('A strong local bearer key is required.');
   const expected = Buffer.from(`Bearer ${localToken}`);
   let active = 0;
+  const waiting = new Set();
   const server = http.createServer({ maxHeaderSize: 16_384 }, (req, res) => {
     const controller = new AbortController();
     const started = Date.now();
     const requestId = randomUUID();
     res.setHeader('x-request-id', requestId);
     let counted = false;
+    let queueWaitMs;
+    let rateLimitCode;
     let abortReason;
     let streaming = false;
     let streamState = { last_event: 'none' };
@@ -365,6 +368,46 @@ export function createProxy({
     };
     req.once('aborted', clientClosed);
     res.once('close', () => { if (!res.writableFinished) clientClosed(); });
+
+    function acquireSlot() {
+      controller.signal.throwIfAborted();
+      const reserve = () => {
+        active++;
+        counted = true;
+      };
+      if (active < maxConcurrent) {
+        reserve();
+        return;
+      }
+      if (waiting.size >= maxQueued) {
+        throw new ProxyError(429, 'proxy_busy', 'The local proxy queue is full. Retry later.');
+      }
+      const queuedAt = Date.now();
+      return new Promise((resolveSlot, reject) => {
+        function remove() {
+          waiting.delete(grant);
+          clearTimeout(queueTimer);
+          controller.signal.removeEventListener('abort', onAbort);
+          queueWaitMs = Date.now() - queuedAt;
+        }
+        function grant() {
+          remove();
+          reserve();
+          resolveSlot();
+        }
+        function onAbort() {
+          remove();
+          reject(controller.signal.reason);
+        }
+        const queueTimer = setTimeout(() => {
+          remove();
+          reject(new ProxyError(429, 'proxy_busy', 'Timed out waiting for a local proxy slot. Retry later.'));
+        }, queueTimeoutMs);
+        queueTimer.unref();
+        waiting.add(grant);
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+      });
+    }
 
     async function handle() {
       const port = server.address().port;
@@ -383,18 +426,15 @@ export function createProxy({
       const isModels = req.method === 'GET' && req.url === '/v1/models';
       const isResponses = req.method === 'POST' && ['/v1/responses', '/v1/responses/compact'].includes(req.url);
       if (!isModels && !isResponses) throw new ProxyError(404, 'not_found', 'This proxy exposes only /health, /v1/models, and native /v1/responses endpoints.');
-      if (active >= maxConcurrent) {
-        res.setHeader('retry-after', '2');
-        throw new ProxyError(429, 'proxy_busy', 'The local proxy is at its concurrency limit. Retry later.');
+      if (isResponses && req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+        throw new ProxyError(415, 'invalid_content_type', 'Use application/json.');
       }
-      active++;
-      counted = true;
+      // Leave queued request bodies unread so the queue does not buffer them in full.
+      await acquireSlot();
+      controller.signal.throwIfAborted();
       let raw;
       let body;
       if (isResponses) {
-        if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
-          throw new ProxyError(415, 'invalid_content_type', 'Use application/json.');
-        }
         raw = await readBody(req, maxBodyBytes);
         try { body = JSON.parse(raw); } catch {
           throw new ProxyError(400, 'invalid_json', 'The request must be valid JSON.');
@@ -561,6 +601,10 @@ export function createProxy({
       if (res.headersSent) { res.destroy(); return; }
       const known = error instanceof ProxyError;
       const status = known ? error.status : controller.signal.aborted ? 504 : 502;
+      if (known && status === 429) {
+        rateLimitCode = error.code;
+        if (rateLimitCode === 'proxy_busy') res.setHeader('retry-after', '2');
+      }
       json(res, status, { error: {
         type: 'proxy_error',
         code: known ? error.code : status === 504 ? 'upstream_timeout' : 'upstream_unavailable',
@@ -569,11 +613,17 @@ export function createProxy({
       } });
     }).finally(() => {
       clearTimeout(timer);
-      if (counted) active--;
+      if (counted) {
+        active--;
+        waiting.values().next().value?.();
+      }
       if (req.url !== '/health') log({
         event: 'request', request_id: requestId, status: res.statusCode,
         completed: res.writableFinished, duration_ms: Date.now() - started,
-        ...(streaming ? { ...streamState, ...(abortReason ? { abort_reason: abortReason } : {}) } : {}),
+        ...(queueWaitMs !== undefined ? { queue_wait_ms: queueWaitMs } : {}),
+        ...(rateLimitCode ? { error_code: rateLimitCode } : {}),
+        ...(streaming ? streamState : {}),
+        ...(abortReason && (streaming || queueWaitMs !== undefined) ? { abort_reason: abortReason } : {}),
       });
     });
   });

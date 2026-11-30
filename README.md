@@ -283,8 +283,13 @@ allowlisted in `provider_error_code`, never its message or body.
 login is invalid: check task priority/process health before signing in again.
 `github_auth_not_signed_in` means no stored login was found; use
 `gh auth login --hostname github.com` in that case. A provider 401 means
-the stored credential was rejected. A 403 means check entitlement or policy;
-429 indicates upstream allowance/rate limits or the local concurrency bound.
+the stored credential was rejected. A 403 means check entitlement or policy.
+The proxy allows four active requests and queues up to eight more in arrival
+order for up to 15 seconds without sending them to Copilot. If the queue is
+full or the wait expires, the proxy returns HTTP 429 (`proxy_busy`) with
+`Retry-After: 2`. The request log records `queue_wait_ms` for queued requests
+and distinguishes local `proxy_busy` from upstream `copilot_http_429` in
+`error_code`. Upstream 429s are still returned without retrying.
 Model/endpoint availability is never silently substituted.
 
 ```powershell

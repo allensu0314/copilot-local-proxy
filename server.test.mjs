@@ -27,7 +27,7 @@ async function fixture(t, options = {}) {
   const post = (body = payload, extra = {}) => fetch(`${base}/v1/responses`, {
     method: 'POST', headers, body: JSON.stringify(body), ...extra,
   });
-  return { base, post };
+  return { base, post, server };
 }
 
 test('health is public; inference rejects missing/wrong keys, browser origins, and rebinding hosts', async t => {
@@ -135,7 +135,9 @@ test('unchanged unauthorized credentials, HTTP errors, and ambiguous network fai
   for (const status of [401, 403, 429, 500, 'network']) {
     await t.test(String(status), async t => {
       let calls = 0;
+      const logs = [];
       const { post } = await fixture(t, {
+        log: entry => logs.push(entry),
         fetchImpl: async () => {
           calls++;
           if (status === 'network') throw new Error('PRIVATE_PROVIDER_DETAIL');
@@ -145,7 +147,10 @@ test('unchanged unauthorized credentials, HTTP errors, and ambiguous network fai
       const r = await post();
       assert.equal(r.status, status === 'network' ? 502 : status);
       assert.equal((await r.text()).includes('PRIVATE_PROVIDER_DETAIL'), false);
-      if (status === 429) assert.equal(r.headers.get('retry-after'), '7');
+      if (status === 429) {
+        assert.equal(r.headers.get('retry-after'), '7');
+        assert.equal(logs.find(entry => entry.event === 'request').error_code, 'copilot_http_429');
+      }
       assert.equal(calls, 1);
     });
   }
@@ -856,21 +861,124 @@ test('Copilot error envelopes become Codex-compatible failures without echoing p
   }
 });
 
-test('concurrency is bounded while an upstream request is pending', async t => {
-  let release;
-  let started;
-  const entered = new Promise(resolve => { started = resolve; });
+test('a saturated proxy admits queued requests in arrival order without raising upstream concurrency', { timeout: 5000 }, async t => {
+  const entered = Promise.withResolvers();
+  const activeInputs = ['active-1', 'active-2', 'active-3', 'active-4'];
+  const slots = new Map(activeInputs.map(input => [input, Promise.withResolvers()]));
+  const calls = [];
+  const { post, server } = await fixture(t, {
+    maxQueued: 2,
+    fetchImpl: async (_, { body }) => {
+      const { input } = JSON.parse(body);
+      calls.push(input);
+      if (slots.has(input)) {
+        if (calls.length === activeInputs.length) entered.resolve();
+        await slots.get(input).promise;
+      }
+      return Response.json({ input });
+    },
+  });
+  const running = Promise.all(activeInputs.map(input => post({ ...payload, input })));
+  await entered.promise;
+  const secondArrival = once(server, 'request');
+  const second = post({ ...payload, input: 'second' });
+  await secondArrival;
+  const thirdArrival = once(server, 'request');
+  const third = post({ ...payload, input: 'third' });
+  await thirdArrival;
+  try {
+    const overflow = await post({ ...payload, input: 'overflow' });
+    assert.equal(overflow.status, 429);
+    assert.equal(overflow.headers.get('retry-after'), '2');
+    assert.equal((await overflow.json()).error.code, 'proxy_busy');
+    assert.deepEqual(calls.slice().sort(), activeInputs);
+    slots.get(activeInputs[0]).resolve();
+    const responses = await Promise.all([second, third]);
+    const inputs = await Promise.all(responses.map(async response => {
+      assert.equal(response.status, 200);
+      return (await response.json()).input;
+    }));
+    assert.deepEqual(inputs, ['second', 'third']);
+  } finally {
+    for (const slot of slots.values()) slot.resolve();
+    for (const response of await running) {
+      assert.equal(response.status, 200);
+      await response.text();
+    }
+  }
+  assert.deepEqual(calls.slice(activeInputs.length), ['second', 'third']);
+});
+
+test('a queue timeout rejects without dispatching upstream', { timeout: 5000 }, async t => {
+  const logs = [];
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let calls = 0;
   const { post } = await fixture(t, {
     maxConcurrent: 1,
-    fetchImpl: () => { started(); return new Promise(resolve => { release = resolve; }); },
+    queueTimeoutMs: 40,
+    log: entry => logs.push(entry),
+    fetchImpl: async () => {
+      calls++;
+      entered.resolve();
+      await release.promise;
+      return Response.json({});
+    },
   });
   const first = post();
-  await entered;
-  const second = await post();
-  assert.equal(second.status, 429);
-  assert.equal((await second.json()).error.code, 'proxy_busy');
-  release(new Response('{}'));
+  await entered.promise;
+  try {
+    const stalled = await post();
+    assert.equal(stalled.status, 429);
+    assert.equal(stalled.headers.get('retry-after'), '2');
+    assert.match((await stalled.json()).error.message, /waiting for a local proxy slot/i);
+    const logged = logs.find(entry => entry.request_id === stalled.headers.get('x-request-id'));
+    assert.equal(logged.error_code, 'proxy_busy');
+    assert.ok(logged.queue_wait_ms >= 30);
+  } finally {
+    release.resolve();
+    assert.equal((await first).status, 200);
+  }
+  assert.equal(calls, 1);
+});
+
+test('disconnecting while queued frees the queue slot without dispatching the cancelled request', { timeout: 5000 }, async t => {
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const disconnected = Promise.withResolvers();
+  const calls = [];
+  const { post, server } = await fixture(t, {
+    maxConcurrent: 1,
+    maxQueued: 1,
+    log: entry => {
+      if (entry.event === 'request' && entry.abort_reason === 'client_disconnected') disconnected.resolve();
+    },
+    fetchImpl: async (_, { body }) => {
+      const { input } = JSON.parse(body);
+      calls.push(input);
+      if (input === 'active') {
+        entered.resolve();
+        await release.promise;
+      }
+      return Response.json({ input });
+    },
+  });
+  const first = post({ ...payload, input: 'active' });
+  await entered.promise;
+  const controller = new AbortController();
+  const arrival = once(server, 'request');
+  const cancelled = assert.rejects(post({ ...payload, input: 'cancelled' }, { signal: controller.signal }), { name: 'AbortError' });
+  await arrival;
+  controller.abort();
+  await cancelled;
+  await disconnected.promise;
+  const nextArrival = once(server, 'request');
+  const next = post({ ...payload, input: 'next' });
+  await nextArrival;
+  release.resolve();
   assert.equal((await first).status, 200);
+  assert.equal((await next).status, 200);
+  assert.deepEqual(calls, ['active', 'next']);
 });
 
 test('upstream deadline aborts the request and surfaces a timeout', async t => {
