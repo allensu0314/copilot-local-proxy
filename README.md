@@ -191,7 +191,7 @@ debug logging. Same-user processes are within the trust boundary.
 Only IPv4 loopback is bound. Browser-origin and non-loopback Host requests
 are rejected, with no CORS permission. Only the fixed Copilot upstream is used,
 redirects are forbidden, and client headers are not forwarded. Requests are
-limited to 16 MiB, four active operations, a 30-second upload, and ten minutes
+limited to 16 MiB, eight active operations, a 30-second upload, and ten minutes
 overall. Streaming uses backpressure and cancels upstream on client disconnect.
 SSE comments keep idle streams alive every 15 seconds between events. Each
 event is buffered only until its delimiter (up to 16 MiB). For eligible early
@@ -284,7 +284,7 @@ login is invalid: check task priority/process health before signing in again.
 `github_auth_not_signed_in` means no stored login was found; use
 `gh auth login --hostname github.com` in that case. A provider 401 means
 the stored credential was rejected. A 403 means check entitlement or policy.
-The proxy allows four active requests and queues up to eight more in arrival
+The proxy allows eight active requests and queues up to eight more in arrival
 order for up to 15 seconds without sending them to Copilot. If the queue is
 full or the wait expires, the proxy returns HTTP 429 (`proxy_busy`) with
 `Retry-After: 2`. The request log records `queue_wait_ms` for queued requests

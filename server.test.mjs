@@ -863,7 +863,7 @@ test('Copilot error envelopes become Codex-compatible failures without echoing p
 
 test('a saturated proxy admits queued requests in arrival order without raising upstream concurrency', { timeout: 5000 }, async t => {
   const entered = Promise.withResolvers();
-  const activeInputs = ['active-1', 'active-2', 'active-3', 'active-4'];
+  const activeInputs = Array.from({ length: 8 }, (_, i) => `active-${i + 1}`);
   const slots = new Map(activeInputs.map(input => [input, Promise.withResolvers()]));
   const calls = [];
   const { post, server } = await fixture(t, {

@@ -336,7 +336,7 @@ async function* responseEvents(body, { signal, heartbeatMs, state, deferPrefix =
 
 export function createProxy({
   localToken, getProviderToken, fetchImpl = fetch, log = () => {},
-  maxBodyBytes = 16 * 1024 * 1024, maxConcurrent = 4, timeoutMs = 600_000,
+  maxBodyBytes = 16 * 1024 * 1024, maxConcurrent = 8, timeoutMs = 600_000,
   maxQueued = 8, queueTimeoutMs = 15_000, heartbeatMs = 15_000,
   connectionRetryDelaysMs = [250, 1_000, 4_000, 10_000, 20_000],
 }) {
