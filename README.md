@@ -1,11 +1,13 @@
 # Local Copilot proxy
 
-A dependency-free Node HTTP service forwarding native OpenAI Responses to
-`https://api.githubcopilot.com`. No VS Code, nested coding agent, protocol
-conversion, or external database is involved. Codex executes its own tools.
-Copilot licensing, model access, organization policies, and usage limits still
-apply. The Copilot endpoint is not a guaranteed public third-party API and may
-change.
+A dependency-free Node HTTP service forwarding OpenAI Responses requests to
+`https://api.githubcopilot.com`. Native Responses models forward untouched to
+`/responses`; `gemini-4-neon` (Gemini 4 Neon) is bridged to Copilot's
+`/chat/completions` endpoint so Codex can use it over `wire_api = "responses"`.
+No VS Code, nested coding agent, or external database is involved. Codex
+executes its own tools. Copilot licensing, model access, organization policies,
+and usage limits still apply. The Copilot endpoint is not a guaranteed public
+third-party API and may change.
 
 ## Set up with a coding agent
 
@@ -136,10 +138,46 @@ and disables hosted web search. Other account-enabled native Responses models
 can be selected with `-m`; adjust the profile's context window for that model.
 Existing client tools/MCP configuration is inherited normally.
 
+## Using Gemini 4 Neon (`gemini-4-neon`)
+
+GitHub Copilot serves **Gemini 4 Neon** (`gemini-4-neon`) only on
+`/chat/completions`, whereas Codex requires `wire_api = "responses"`. When a
+request to `POST /v1/responses` specifies `model: "gemini-4-neon"`, the proxy
+translates the Responses request and SSE/JSON response to and from Copilot's
+`/chat/completions` endpoint, preserving tool calls (including namespaced and
+custom tools), image inputs, token usage, and `reasoning_text` /
+`reasoning_opaque` round-tripping.
+
+- **Codex CLI (all platforms):**
+  ```sh
+  node manage.mjs codex -m gemini-4-neon
+  # Optional: raise context window (max prompt tokens 983,040) or reasoning effort (low|medium|high|xhigh)
+  node manage.mjs codex -m gemini-4-neon -c model_context_window=983040 -c model_reasoning_effort=high
+  ```
+- **Codex CLI (Windows launcher):**
+  ```powershell
+  codex-copilot -m gemini-4-neon
+  codex-copilot exec -m gemini-4-neon "Reply exactly CONNECTED. Do not use tools."
+  ```
+- **Codex desktop app:** After installing with `--desktop` (`install.ps1 -Desktop`
+  or `node manage.mjs install --desktop`), set `model = "gemini-4-neon"` (and
+  optionally `model_context_window = 983040`, `model_reasoning_effort = "high"`)
+  at the top of `~/.codex/config.toml`, then open a new local chat (restart the
+  app if a new chat keeps the previous model).
+
+Notes for `gemini-4-neon`:
+- Supported reasoning efforts are `low`, `medium`, `high`, and `xhigh`. Codex
+  values `max`/`ultra` are clamped to `xhigh`, `minimal` maps to `low`, and
+  `none` omits `reasoning_effort`.
+- Stateful Responses options (`previous_response_id`, `conversation`,
+  `background: true`), hosted Responses tools (such as `web_search`), and
+  `POST /v1/responses/compact` are rejected with HTTP 400 rather than silently
+  ignored.
+
 Base URL: `http://127.0.0.1:39117/v1`. Supported routes:
 `GET /health`, authenticated `GET /v1/models`, `POST /v1/responses`, and
-`POST /v1/responses/compact` (the last requires upstream support).
-No Chat Completions conversion, WebSocket bridge, or server-side tools.
+`POST /v1/responses/compact` (native Responses models only; requires upstream
+support). No WebSocket bridge or server-side tools.
 
 ## Install / reinstall
 

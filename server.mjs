@@ -10,6 +10,12 @@ import { finished, pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { once } from 'node:events';
 import { channel } from 'node:diagnostics_channel';
+import {
+  chatCompletionToResponse,
+  chatCompletionsToResponsesStream,
+  isChatCompletionsModel,
+  toChatCompletionsRequest,
+} from './chat-bridge.mjs';
 
 const execute = promisify(execFile);
 const upstream = 'https://api.githubcopilot.com';
@@ -198,7 +204,9 @@ const streamEvents = new Set([
   'response.content_part.added', 'response.content_part.done',
   'response.output_text.delta', 'response.output_text.done',
   'response.function_call_arguments.delta', 'response.function_call_arguments.done',
+  'response.reasoning_summary_part.added', 'response.reasoning_summary_part.done',
   'response.reasoning_summary_text.delta', 'response.reasoning_summary_text.done',
+  'response.custom_tool_call_input.done',
 ]);
 const providerErrorCodes = new Set([
   'timeout', 'request_timeout', 'upstream_timeout', 'server_error', 'internal_error',
@@ -207,11 +215,18 @@ const providerErrorCodes = new Set([
 ]);
 const itemTypes = new Set(['reasoning', 'message', 'function_call', 'custom_tool_call']);
 
+function isClientSideTool(tool) {
+  if (!tool || typeof tool !== 'object') return false;
+  if (tool.type === 'function' || tool.type === 'custom') return true;
+  return tool.type === 'namespace' && Array.isArray(tool.tools) &&
+    tool.tools.every(nested => nested && ['function', 'custom'].includes(nested.type));
+}
+
 function canRetryStream(body) {
   return body.store === false && body.previous_response_id === undefined &&
     body.conversation === undefined && (body.background === undefined || body.background === false) &&
     (body.tools === undefined || (Array.isArray(body.tools) &&
-      body.tools.every(tool => tool && ['function', 'custom'].includes(tool.type))));
+      body.tools.every(isClientSideTool)));
 }
 
 async function* responseEvents(body, { signal, heartbeatMs, state, deferPrefix = false }) {
@@ -434,6 +449,9 @@ export function createProxy({
       controller.signal.throwIfAborted();
       let raw;
       let body;
+      let upstreamPath = req.url.slice(3);
+      let upstreamBody;
+      let chatBridge = null;
       if (isResponses) {
         raw = await readBody(req, maxBodyBytes);
         try { body = JSON.parse(raw); } catch {
@@ -444,9 +462,26 @@ export function createProxy({
             (body.input !== undefined && typeof body.input !== 'string' && !Array.isArray(body.input))) {
           throw new ProxyError(400, 'invalid_request', 'Provide a model and a string or array input.');
         }
+        if (isChatCompletionsModel(body.model)) {
+          if (req.url === '/v1/responses/compact') {
+            throw new ProxyError(400, 'unsupported_api_for_model',
+              'The requested model does not support /v1/responses/compact.');
+          }
+          try {
+            const translated = toChatCompletionsRequest(body);
+            upstreamPath = '/chat/completions';
+            upstreamBody = Buffer.from(JSON.stringify(translated.payload));
+            chatBridge = { model: translated.payload.model, toolMap: translated.toolMap };
+          } catch (error) {
+            if (error?.isProxyError) throw new ProxyError(error.status, error.code, error.message);
+            throw error;
+          }
+        } else {
+          upstreamBody = raw;
+        }
       }
       let token = await getProviderToken();
-      const sendOnce = () => fetchImpl(`${upstream}${req.url.slice(3)}`, {
+      const sendOnce = () => fetchImpl(`${upstream}${upstreamPath}`, {
         method: req.method,
         headers: {
           authorization: `Bearer ${token}`,
@@ -457,7 +492,7 @@ export function createProxy({
           'x-request-id': requestId,
           ...(isResponses ? { 'x-initiator': initiator(body) } : {}),
         },
-        body: raw,
+        body: upstreamBody,
         redirect: 'error',
         signal: controller.signal,
       });
@@ -515,13 +550,44 @@ export function createProxy({
         return result;
       };
       let result = await fetchResult();
+      const upstreamContentType = result.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+      if (chatBridge && body.stream === true && upstreamContentType !== 'text/event-stream') {
+        await result.body?.cancel();
+        throw new ProxyError(502, 'upstream_invalid_stream', 'Copilot did not return an SSE stream.');
+      }
+      if (chatBridge && body.stream !== true) {
+        const chunks = [];
+        let size = 0;
+        if (result.body) {
+          const reader = result.body.getReader();
+          try {
+            while (true) {
+              const next = await reader.read();
+              if (next.done) break;
+              size += next.value.byteLength;
+              if (size > maxBodyBytes) {
+                throw new ProxyError(502, 'upstream_event_too_large', 'Copilot returned an oversized response.');
+              }
+              chunks.push(next.value);
+            }
+          } finally {
+            await reader.cancel().catch(() => {});
+            reader.releaseLock();
+          }
+        }
+        let completion;
+        try { completion = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch {
+          throw new ProxyError(502, 'upstream_invalid_response', 'Copilot returned invalid JSON.');
+        }
+        json(res, result.status, chatCompletionToResponse(completion, chatBridge));
+        return;
+      }
       res.writeHead(result.status, {
         'content-type': result.headers.get('content-type') || 'application/json',
         'cache-control': 'no-store',
         'x-content-type-options': 'nosniff',
       });
-      streaming = isResponses && body.stream === true &&
-        result.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'text/event-stream';
+      streaming = isResponses && body.stream === true && upstreamContentType === 'text/event-stream';
       if (streaming) {
         res.flushHeaders();
         const recoverable = req.url === '/v1/responses' && canRetryStream(body);
@@ -533,18 +599,23 @@ export function createProxy({
             if (!result.body) {
               throw new ProxyError(502, 'upstream_stream_incomplete', 'Copilot returned an empty stream.');
             }
-            for await (const chunk of responseEvents(result.body, {
+            const eventBody = chatBridge
+              ? chatCompletionsToResponsesStream(result.body, chatBridge)
+              : result.body;
+            for await (const chunk of responseEvents(eventBody, {
               signal: controller.signal, heartbeatMs, state: streamState, deferPrefix: recoverable,
             })) {
               if (!res.write(chunk)) await once(res, 'drain', { signal: controller.signal });
             }
             break;
           } catch (error) {
-            const reason = error instanceof ProxyError ? error.code : transportFailure(error).reason;
+            const knownError = error instanceof ProxyError ? error
+              : error?.isProxyError ? new ProxyError(error.status, error.code, error.message) : null;
+            const reason = knownError ? knownError.code : transportFailure(error).reason;
             const transient = reason === 'upstream_stream_incomplete' ||
               ['ECONNRESET', 'EPIPE', 'UND_ERR_SOCKET', 'UND_ERR_BODY_TIMEOUT'].includes(reason);
             if (!recoverable || streamState.output_committed || !transient ||
-                attempt >= 3 || controller.signal.aborted) throw error;
+                attempt >= 3 || controller.signal.aborted) throw knownError || error;
             log({
               event: 'upstream_stream_retry', request_id: requestId,
               reason, ...streamState, duration_ms: Date.now() - started,
