@@ -241,9 +241,66 @@ test('streams gemini-4-neon text, reasoning summary, trailing reasoning_opaque, 
   assert.equal(completed.response.output[0].type, 'reasoning');
   assert.deepEqual(completed.response.output[0].summary, [{ type: 'summary_text', text: 'Thinking step.' }]);
   assert.equal(completed.response.output[1].type, 'message');
+  assert.equal(completed.response.output[1].phase, 'final_answer');
   assert.equal(completed.response.output[1].content[0].text, 'CONNECTED');
   assert.equal(completed.response.output[2].type, 'reasoning');
   assert.equal(completed.response.output[2].encrypted_content, 'OPAQUE_END');
+});
+
+test('splits multi-heading reasoning summaries and marks pre-tool text as commentary', async t => {
+  const stream =
+    chatSse({
+      id: 'chat_prog', model: 'gemini-4-neon',
+      choices: [{ index: 0, delta: { role: 'assistant', reasoning_text: '**Step One**\n\nInspecting files.' } }],
+    }) +
+    chatSse({
+      id: 'chat_prog', model: 'gemini-4-neon',
+      choices: [{ index: 0, delta: { role: 'assistant', reasoning_text: '**Step Two**\n\nRunning check.' } }],
+    }) +
+    chatSse({
+      id: 'chat_prog', model: 'gemini-4-neon',
+      choices: [{ index: 0, delta: { role: 'assistant', content: 'Checking the repo files now.' } }],
+    }) +
+    chatSse({
+      id: 'chat_prog', model: 'gemini-4-neon',
+      choices: [{
+        index: 0,
+        delta: {
+          role: 'assistant',
+          reasoning_opaque: 'SIG_PROG',
+          tool_calls: [{ index: 0, id: 'call_p1', type: 'function', function: { name: 'exec_command', arguments: '{"cmd":"ls"}' } }],
+        },
+      }],
+    }) +
+    chatSse({
+      id: 'chat_prog', model: 'gemini-4-neon',
+      choices: [{ index: 0, finish_reason: 'tool_calls', delta: {} }],
+    }) +
+    'data: [DONE]\n\n';
+
+  const { post } = await fixture(t, {
+    fetchImpl: async () => new Response(stream, { headers: { 'content-type': 'text/event-stream' } }),
+  });
+  const r = await post({
+    model: 'gemini-4-neon',
+    stream: true,
+    store: false,
+    input: 'List files',
+    tools: [{ type: 'function', name: 'exec_command', parameters: { type: 'object' } }],
+  });
+  const events = parseSse(await r.text());
+  const summaryDeltas = events.filter(e => e.type === 'response.reasoning_summary_text.delta');
+  assert.deepEqual(summaryDeltas.map(e => e.summary_index), [0, 1]);
+  const completed = events.at(-1);
+  assert.equal(completed.type, 'response.completed');
+  assert.equal(completed.response.output[0].type, 'reasoning');
+  assert.equal(completed.response.output[0].summary.length, 2);
+  assert.equal(completed.response.output[1].type, 'message');
+  assert.equal(completed.response.output[1].phase, 'commentary');
+  assert.equal(completed.response.output[1].content[0].text, 'Checking the repo files now.');
+  assert.equal(completed.response.output[2].type, 'function_call');
+  assert.equal(completed.response.output[3].type, 'reasoning');
+  assert.equal(completed.response.output[3].encrypted_content, 'SIG_PROG');
 });
 
 test('streams parallel, namespaced, and custom tool calls with reasoning_opaque attached before calls', async t => {
@@ -458,6 +515,7 @@ test('serves Codex remote model catalog for /v1/models?client_version= without f
   assert.equal(catalog.models[0].display_name, 'Gemini 4 Neon');
   assert.equal(catalog.models[0].visibility, 'list');
   assert.equal(catalog.models[0].context_window, 983040);
+  assert.match(catalog.models[0].base_instructions, /progress update/i);
   assert.deepEqual(catalog.models[0].supported_reasoning_levels.map(r => r.effort), ['low', 'medium', 'high', 'xhigh']);
 
   // Unavailable on account -> empty remote list (never advertises unentitled models).

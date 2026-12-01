@@ -16,7 +16,14 @@ const chatCompletionsModels = new Map([
     reasoningEfforts: new Set(['low', 'medium', 'high', 'xhigh']),
     defaultContextWindow: 983040,
     defaultMaxContextWindow: 1048576,
-    baseInstructions: 'You are a coding agent operating in the user workspace. Use the available tools to inspect files, run commands, make minimal accurate edits, and verify your changes before replying.',
+    baseInstructions: [
+      'You are a coding agent operating in the user workspace. Use the available tools to inspect files, run commands, make minimal accurate edits, and verify your changes before replying.',
+      '',
+      '# Progress updates',
+      'Before calling tools and whenever you move to a new step, find something important, or change approach, include a brief 1-2 sentence progress update in your response text alongside your tool call explaining what you are doing or just found.',
+      'Keep progress updates concise and informative; do not repeat unchanged status and do not ask the user questions in progress updates.',
+      'When all work is complete, provide a clear, self-contained final answer.',
+    ].join('\n'),
   }],
 ]);
 
@@ -459,12 +466,14 @@ export function chatCompletionToResponse(completion, { model, toolMap } = {}) {
     });
   }
 
+  const hasToolCalls = Array.isArray(message.tool_calls) && message.tool_calls.length > 0;
   if (typeof message.content === 'string' && message.content.length > 0) {
     output.push({
       id: `msg_${randomUUID()}`,
       type: 'message',
       status: 'completed',
       role: 'assistant',
+      phase: hasToolCalls ? 'commentary' : 'final_answer',
       content: [{ type: 'output_text', text: message.content, annotations: [] }],
     });
   }
@@ -550,37 +559,57 @@ export function chatCompletionsToResponsesStream(upstreamBody, { model, toolMap,
     emit(controller, { type: 'response.in_progress', response: base });
   };
 
+  const closeReasoningSummaryPart = (controller, item) => {
+    if (!item.summaryPartOpen) return;
+    item.summaryPartOpen = false;
+    const summaryIndex = item.summaryParts.length - 1;
+    const text = item.summaryParts[summaryIndex] || '';
+    emit(controller, {
+      type: 'response.reasoning_summary_text.done',
+      item_id: item.id,
+      output_index: item.outputIndex,
+      summary_index: summaryIndex,
+      text,
+    });
+    emit(controller, {
+      type: 'response.reasoning_summary_part.done',
+      item_id: item.id,
+      output_index: item.outputIndex,
+      summary_index: summaryIndex,
+      part: { type: 'summary_text', text },
+    });
+  };
+
+  const openReasoningSummaryPart = (controller, item) => {
+    const summaryIndex = item.summaryParts.length;
+    item.summaryParts.push('');
+    item.summaryPartOpen = true;
+    emit(controller, {
+      type: 'response.reasoning_summary_part.added',
+      item_id: item.id,
+      output_index: item.outputIndex,
+      summary_index: summaryIndex,
+      part: { type: 'summary_text', text: '' },
+    });
+    return summaryIndex;
+  };
+
   const closeReasoning = controller => {
     if (!activeReasoning) return;
     const item = activeReasoning;
     activeReasoning = null;
-    if (item.summaryPartAdded) {
-      emit(controller, {
-        type: 'response.reasoning_summary_text.done',
-        item_id: item.id,
-        output_index: item.outputIndex,
-        summary_index: 0,
-        text: item.summaryText,
-      });
-      emit(controller, {
-        type: 'response.reasoning_summary_part.done',
-        item_id: item.id,
-        output_index: item.outputIndex,
-        summary_index: 0,
-        part: { type: 'summary_text', text: item.summaryText },
-      });
-    }
+    closeReasoningSummaryPart(controller, item);
     const doneItem = {
       id: item.id,
       type: 'reasoning',
-      summary: item.summaryText ? [{ type: 'summary_text', text: item.summaryText }] : [],
+      summary: item.summaryParts.filter(Boolean).map(text => ({ type: 'summary_text', text })),
       ...(item.encryptedContent ? { encrypted_content: item.encryptedContent } : {}),
     };
     outputItems.push(doneItem);
     emit(controller, { type: 'response.output_item.done', output_index: item.outputIndex, item: doneItem });
   };
 
-  const closeMessage = controller => {
+  const closeMessage = (controller, phase) => {
     if (!activeMessage) return;
     const item = activeMessage;
     activeMessage = null;
@@ -603,6 +632,7 @@ export function chatCompletionsToResponsesStream(upstreamBody, { model, toolMap,
       type: 'message',
       status: 'completed',
       role: 'assistant',
+      ...(phase ? { phase } : {}),
       content: [{ type: 'output_text', text: item.text, annotations: [] }],
     };
     outputItems.push(doneItem);
@@ -677,8 +707,9 @@ export function chatCompletionsToResponsesStream(upstreamBody, { model, toolMap,
   const finalize = controller => {
     if (finished) return;
     finished = true;
+    const hasToolCalls = toolCalls.size > 0 || finishReason === 'tool_calls';
     closeReasoning(controller);
-    closeMessage(controller);
+    closeMessage(controller, hasToolCalls ? 'commentary' : 'final_answer');
     closeToolCalls(controller);
     if (trailingReasoningOpaque) {
       const outputIndex = nextOutputIndex++;
@@ -755,34 +786,35 @@ export function chatCompletionsToResponsesStream(upstreamBody, { model, toolMap,
     const reasoningText = typeof delta.reasoning_text === 'string' ? delta.reasoning_text
       : typeof delta.reasoning_content === 'string' ? delta.reasoning_content : '';
     if (reasoningText) {
-      closeMessage(controller);
+      closeMessage(controller, 'commentary');
       if (!activeReasoning) {
         activeReasoning = {
           id: `rs_${randomUUID()}`,
           outputIndex: nextOutputIndex++,
-          summaryText: '',
+          summaryParts: [],
+          summaryPartOpen: false,
           encryptedContent: undefined,
-          summaryPartAdded: true,
         };
         emit(controller, {
           type: 'response.output_item.added',
           output_index: activeReasoning.outputIndex,
           item: { id: activeReasoning.id, type: 'reasoning', summary: [] },
         });
-        emit(controller, {
-          type: 'response.reasoning_summary_part.added',
-          item_id: activeReasoning.id,
-          output_index: activeReasoning.outputIndex,
-          summary_index: 0,
-          part: { type: 'summary_text', text: '' },
-        });
       }
-      activeReasoning.summaryText += reasoningText;
+      const currentText = activeReasoning.summaryParts.at(-1) || '';
+      if (!activeReasoning.summaryPartOpen) {
+        openReasoningSummaryPart(controller, activeReasoning);
+      } else if (currentText && /^\s*\*\*[^\n*]+\*\*/.test(reasoningText)) {
+        closeReasoningSummaryPart(controller, activeReasoning);
+        openReasoningSummaryPart(controller, activeReasoning);
+      }
+      const summaryIndex = activeReasoning.summaryParts.length - 1;
+      activeReasoning.summaryParts[summaryIndex] += reasoningText;
       emit(controller, {
         type: 'response.reasoning_summary_text.delta',
         item_id: activeReasoning.id,
         output_index: activeReasoning.outputIndex,
-        summary_index: 0,
+        summary_index: summaryIndex,
         delta: reasoningText,
       });
     }
@@ -794,9 +826,9 @@ export function chatCompletionsToResponsesStream(upstreamBody, { model, toolMap,
         activeReasoning = {
           id: `rs_${randomUUID()}`,
           outputIndex: nextOutputIndex++,
-          summaryText: '',
+          summaryParts: [],
+          summaryPartOpen: false,
           encryptedContent: delta.reasoning_opaque,
-          summaryPartAdded: false,
         };
         emit(controller, {
           type: 'response.output_item.added',
@@ -841,7 +873,7 @@ export function chatCompletionsToResponsesStream(upstreamBody, { model, toolMap,
 
     if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) {
       closeReasoning(controller);
-      closeMessage(controller);
+      closeMessage(controller, 'commentary');
       for (const tc of delta.tool_calls) {
         const idx = tc.index ?? 0;
         let entry = toolCalls.get(idx);
