@@ -1,13 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createProxy } from './server.mjs';
-import { isChatCompletionsModel, toChatCompletionsRequest, chatCompletionToResponse } from './chat-bridge.mjs';
+import {
+  isChatCompletionsModel,
+  toChatCompletionsRequest,
+  chatCompletionToResponse,
+  codexCatalogForModels,
+} from './chat-bridge.mjs';
 import { providerConfiguration } from './manage.mjs';
 
 const execute = promisify(execFile);
@@ -424,6 +429,126 @@ test('handles incomplete finish_reason, truncated streams, early recovery, redac
   assert.equal(mapped.output[0].type, 'function_call');
   assert.equal(mapped.output[0].name, 'exec_command');
 });
+
+test('serves Codex remote model catalog for /v1/models?client_version= without forwarding query params', async t => {
+  const upstreamUrls = [];
+  let copilotData = [
+    {
+      id: 'gemini-4-neon',
+      name: 'Gemini 4 Neon',
+      capabilities: {
+        limits: { max_prompt_tokens: 983040, max_context_window_tokens: 1048576 },
+        supports: { reasoning_effort: ['low', 'medium', 'high', 'xhigh'], parallel_tool_calls: true, vision: true },
+      },
+    },
+    { id: 'gpt-6.1-sol', name: 'GPT-6.1 Sol' },
+  ];
+  const { base } = await fixture(t, {
+    fetchImpl: async url => {
+      upstreamUrls.push(url);
+      return Response.json({ data: copilotData });
+    },
+  });
+
+  const ok = await fetch(`${base}/v1/models?client_version=0.171.0`, { headers });
+  assert.equal(ok.status, 200);
+  const catalog = await ok.json();
+  assert.equal(catalog.models.length, 1);
+  assert.equal(catalog.models[0].slug, 'gemini-4-neon');
+  assert.equal(catalog.models[0].display_name, 'Gemini 4 Neon');
+  assert.equal(catalog.models[0].visibility, 'list');
+  assert.equal(catalog.models[0].context_window, 983040);
+  assert.deepEqual(catalog.models[0].supported_reasoning_levels.map(r => r.effort), ['low', 'medium', 'high', 'xhigh']);
+
+  // Unavailable on account -> empty remote list (never advertises unentitled models).
+  copilotData = [{ id: 'gpt-6.1-sol', name: 'GPT-6.1 Sol' }];
+  const empty = await fetch(`${base}/v1/models?client_version=0.171.0`, { headers });
+  assert.equal(empty.status, 200);
+  assert.deepEqual(await empty.json(), { models: [] });
+
+  // Arbitrary extra query parameters stay rejected.
+  for (const bad of ['/v1/models?client_version=0.171.0&extra=1', '/v1/models?client_version=../x', '/v1/models?foo=bar']) {
+    assert.equal((await fetch(base + bad, { headers })).status, 404);
+  }
+  assert.deepEqual(upstreamUrls, ['https://api.githubcopilot.com/models', 'https://api.githubcopilot.com/models']);
+  assert.deepEqual(codexCatalogForModels({}), { models: [] });
+});
+
+test('installed Codex app-server lists Gemini 4 Neon in model/list when entitled on Copilot',
+  { skip: process.platform !== 'win32' }, async t => {
+    const powershell = join(process.env.ProgramFiles, 'PowerShell', '7', 'pwsh.exe');
+    const { stdout } = await execute(powershell, ['-NoProfile', '-NonInteractive', '-Command',
+      "$app = Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1; " +
+      "if ($app) { Join-Path $app.InstallLocation 'app\\resources\\codex.exe' }"],
+    { windowsHide: true, timeout: 15_000 });
+    const cli = stdout.trim();
+    if (!cli) { t.skip('Codex desktop is not installed'); return; }
+    const root = await mkdtemp(join(tmpdir(), 'copilot-proxy-codex-list-'));
+    const { server } = await fixture(t, {
+      fetchImpl: async url => {
+        assert.equal(url, 'https://api.githubcopilot.com/models');
+        return Response.json({
+          data: [{
+            id: 'gemini-4-neon',
+            name: 'Gemini 4 Neon',
+            capabilities: {
+              limits: { max_prompt_tokens: 983040, max_context_window_tokens: 1048576 },
+              supports: { reasoning_effort: ['low', 'medium', 'high', 'xhigh'], parallel_tool_calls: true, vision: true },
+            },
+          }],
+        });
+      },
+    });
+    const keyPath = join(root, 'local-key');
+    const configPath = join(root, 'installation.json');
+    await writeFile(keyPath, localToken);
+    await writeFile(configPath, JSON.stringify({ port: server.address().port, localTokenPath: keyPath }));
+    await writeFile(join(root, 'config.toml'), providerConfiguration({ port: server.address().port, configPath }));
+    const child = spawn(cli, ['app-server'], {
+      cwd: root, env: { ...process.env, CODEX_HOME: root }, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    try {
+      let buf = '';
+      const responses = new Map();
+      child.stdout.on('data', chunk => {
+        buf += chunk.toString('utf8');
+        let nl;
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          try {
+            const msg = JSON.parse(line);
+            if (msg.id !== undefined) responses.set(msg.id, msg);
+          } catch { /* Ignore non-JSON output. */ }
+        }
+      });
+      const waitFor = async id => {
+        const deadline = Date.now() + 15_000;
+        while (!responses.has(id)) {
+          if (Date.now() > deadline) throw new Error(`Timed out waiting for JSON-RPC response ${id}`);
+          await new Promise(r => setTimeout(r, 25));
+        }
+        return responses.get(id);
+      };
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { clientInfo: { name: 'test', version: '1.0' } } }) + '\n');
+      await waitFor(1);
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'model/list', params: { includeHidden: false } }) + '\n');
+      const list = await waitFor(2);
+      const gemini = list.result?.data?.find(m => m.id === 'gemini-4-neon');
+      assert.ok(gemini, JSON.stringify(list.result?.data?.map(m => m.id)));
+      assert.equal(gemini.displayName, 'Gemini 4 Neon');
+      assert.deepEqual(gemini.supportedReasoningEfforts.map(e => e.reasoningEffort), ['low', 'medium', 'high', 'xhigh']);
+      // Built-in models remain present alongside Gemini 4 Neon.
+      assert.ok(list.result.data.length > 1);
+    } finally {
+      child.stdin.end();
+      child.kill();
+      await once(child, 'exit').catch(() => {});
+      await new Promise(r => setTimeout(r, 200));
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => {});
+    }
+  });
 
 test('installed Codex completes a multi-turn gemini-4-neon session through the Chat Completions bridge',
   { skip: process.platform !== 'win32' }, async t => {

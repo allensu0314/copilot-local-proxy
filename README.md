@@ -159,11 +159,15 @@ custom tools), image inputs, token usage, and `reasoning_text` /
   codex-copilot -m gemini-4-neon
   codex-copilot exec -m gemini-4-neon "Reply exactly CONNECTED. Do not use tools."
   ```
-- **Codex desktop app:** After installing with `--desktop` (`install.ps1 -Desktop`
-  or `node manage.mjs install --desktop`), set `model = "gemini-4-neon"` (and
-  optionally `model_context_window = 983040`, `model_reasoning_effort = "high"`)
-  at the top of `~/.codex/config.toml`, then open a new local chat (restart the
-  app if a new chat keeps the previous model).
+- **Codex desktop app:** After installing or updating the proxy with `--desktop`
+  (`install.ps1 -Desktop` or `node manage.mjs install --desktop`), fully quit
+  and reopen the Codex desktop app. The proxy advertises `gemini-4-neon` to
+  Codex's model catalog (`GET /v1/models?client_version=...`) whenever your
+  Copilot account has access to it, so **Gemini 4 Neon** appears directly in the
+  **Select model** dropdown alongside the built-in models (with `low`, `medium`,
+  `high`, and `xhigh` reasoning levels). You can also set
+  `model = "gemini-4-neon"` at the top of `~/.codex/config.toml` to make it your
+  default.
 
 Notes for `gemini-4-neon`:
 - Supported reasoning efforts are `low`, `medium`, `high`, and `xhigh`. Codex

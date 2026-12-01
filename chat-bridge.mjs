@@ -1,8 +1,22 @@
 import { randomUUID } from 'node:crypto';
 
+const reasoningEffortDescriptions = new Map([
+  ['low', 'Fast responses with lighter reasoning'],
+  ['medium', 'Balances speed and reasoning depth for everyday tasks'],
+  ['high', 'Greater reasoning depth for complex problems'],
+  ['xhigh', 'Extra high reasoning depth for complex problems'],
+]);
+
 const chatCompletionsModels = new Map([
   ['gemini-4-neon', {
+    displayName: 'Gemini 4 Neon',
+    description: 'Google Gemini 4 Neon via GitHub Copilot.',
+    priority: 5,
+    defaultReasoningEffort: 'medium',
     reasoningEfforts: new Set(['low', 'medium', 'high', 'xhigh']),
+    defaultContextWindow: 983040,
+    defaultMaxContextWindow: 1048576,
+    baseInstructions: 'You are a coding agent operating in the user workspace. Use the available tools to inspect files, run commands, make minimal accurate edits, and verify your changes before replying.',
   }],
 ]);
 
@@ -14,6 +28,54 @@ const providerErrorCodes = new Set([
 
 export function isChatCompletionsModel(model) {
   return typeof model === 'string' && chatCompletionsModels.has(model.trim());
+}
+
+export function codexCatalogForModels(copilotModels) {
+  const available = Array.isArray(copilotModels?.data) ? copilotModels.data : [];
+  const models = [];
+  for (const item of available) {
+    const id = typeof item?.id === 'string' ? item.id.trim() : '';
+    const spec = chatCompletionsModels.get(id);
+    if (!spec) continue;
+    const upstreamEfforts = Array.isArray(item?.capabilities?.supports?.reasoning_effort)
+      ? item.capabilities.supports.reasoning_effort.filter(effort => spec.reasoningEfforts.has(effort))
+      : [];
+    const efforts = upstreamEfforts.length ? upstreamEfforts : [...spec.reasoningEfforts];
+    const defaultEffort = efforts.includes(spec.defaultReasoningEffort) ? spec.defaultReasoningEffort : efforts[0];
+    const limits = item?.capabilities?.limits;
+    const contextWindow = Number.isInteger(limits?.max_prompt_tokens) && limits.max_prompt_tokens > 0
+      ? limits.max_prompt_tokens : spec.defaultContextWindow;
+    const maxContextWindow = Number.isInteger(limits?.max_context_window_tokens) && limits.max_context_window_tokens > 0
+      ? limits.max_context_window_tokens : spec.defaultMaxContextWindow;
+    const supportsVision = Boolean(item?.capabilities?.supports?.vision ?? true);
+    models.push({
+      slug: id,
+      display_name: typeof item?.name === 'string' && item.name.trim() ? item.name.trim() : spec.displayName,
+      description: spec.description,
+      default_reasoning_level: defaultEffort,
+      supported_reasoning_levels: efforts.map(effort => ({
+        effort,
+        description: reasoningEffortDescriptions.get(effort) || `${effort} reasoning effort`,
+      })),
+      shell_type: 'unified_exec',
+      visibility: 'list',
+      supported_in_api: true,
+      priority: spec.priority,
+      support_verbosity: false,
+      truncation_policy: { mode: 'tokens', limit: 10000 },
+      experimental_supported_tools: [],
+      base_instructions: spec.baseInstructions,
+      context_window: contextWindow,
+      max_context_window: maxContextWindow,
+      effective_context_window_percent: 95,
+      input_modalities: supportsVision ? ['text', 'image'] : ['text'],
+      supports_reasoning_summaries: true,
+      default_reasoning_summary: 'auto',
+      supports_parallel_tool_calls: Boolean(item?.capabilities?.supports?.parallel_tool_calls ?? true),
+      supports_search_tool: false,
+    });
+  }
+  return { models };
 }
 
 function bridgeError(status, code, message) {

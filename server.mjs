@@ -13,6 +13,7 @@ import { channel } from 'node:diagnostics_channel';
 import {
   chatCompletionToResponse,
   chatCompletionsToResponsesStream,
+  codexCatalogForModels,
   isChatCompletionsModel,
   toChatCompletionsRequest,
 } from './chat-bridge.mjs';
@@ -439,8 +440,9 @@ export function createProxy({
         throw new ProxyError(401, 'unauthorized', 'A valid local proxy bearer key is required.');
       }
       const isModels = req.method === 'GET' && req.url === '/v1/models';
+      const isCodexCatalog = req.method === 'GET' && /^\/v1\/models\?client_version=[0-9A-Za-z._-]{1,64}$/.test(req.url);
       const isResponses = req.method === 'POST' && ['/v1/responses', '/v1/responses/compact'].includes(req.url);
-      if (!isModels && !isResponses) throw new ProxyError(404, 'not_found', 'This proxy exposes only /health, /v1/models, and native /v1/responses endpoints.');
+      if (!isModels && !isCodexCatalog && !isResponses) throw new ProxyError(404, 'not_found', 'This proxy exposes only /health, /v1/models, and native /v1/responses endpoints.');
       if (isResponses && req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
         throw new ProxyError(415, 'invalid_content_type', 'Use application/json.');
       }
@@ -449,7 +451,7 @@ export function createProxy({
       controller.signal.throwIfAborted();
       let raw;
       let body;
-      let upstreamPath = req.url.slice(3);
+      let upstreamPath = isCodexCatalog ? '/models' : req.url.slice(3);
       let upstreamBody;
       let chatBridge = null;
       if (isResponses) {
@@ -485,7 +487,7 @@ export function createProxy({
         method: req.method,
         headers: {
           authorization: `Bearer ${token}`,
-          accept: isModels || !body.stream ? 'application/json' : 'text/event-stream',
+          accept: isModels || isCodexCatalog || !body.stream ? 'application/json' : 'text/event-stream',
           'content-type': 'application/json',
           'user-agent': 'copilot-local-proxy/1.0',
           'copilot-integration-id': 'copilot-developer-cli',
@@ -555,7 +557,7 @@ export function createProxy({
         await result.body?.cancel();
         throw new ProxyError(502, 'upstream_invalid_stream', 'Copilot did not return an SSE stream.');
       }
-      if (chatBridge && body.stream !== true) {
+      if (isCodexCatalog || (chatBridge && body.stream !== true)) {
         const chunks = [];
         let size = 0;
         if (result.body) {
@@ -575,11 +577,13 @@ export function createProxy({
             reader.releaseLock();
           }
         }
-        let completion;
-        try { completion = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch {
+        let parsed;
+        try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch {
           throw new ProxyError(502, 'upstream_invalid_response', 'Copilot returned invalid JSON.');
         }
-        json(res, result.status, chatCompletionToResponse(completion, chatBridge));
+        json(res, result.status, isCodexCatalog
+          ? codexCatalogForModels(parsed)
+          : chatCompletionToResponse(parsed, chatBridge));
         return;
       }
       res.writeHead(result.status, {
