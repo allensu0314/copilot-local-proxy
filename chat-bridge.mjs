@@ -273,7 +273,36 @@ function translateResponseFormat(text) {
   return undefined;
 }
 
-export function toChatCompletionsRequest(body) {
+const defaultMaxChatPayloadBytes = 4_500_000;
+const omittedImagePlaceholder = {
+  type: 'text',
+  text: '[Earlier image omitted to stay within Copilot request size limit]',
+};
+
+function pruneOldImagesIfNeeded(payload, maxPayloadBytes) {
+  if (!Number.isFinite(maxPayloadBytes) || maxPayloadBytes <= 0) return;
+  const imageRefs = [];
+  for (const msg of payload.messages) {
+    if (!Array.isArray(msg.content)) continue;
+    for (let i = 0; i < msg.content.length; i++) {
+      if (msg.content[i]?.type === 'image_url') {
+        imageRefs.push({ content: msg.content, index: i });
+      }
+    }
+  }
+  if (!imageRefs.length) return;
+  let size = Buffer.byteLength(JSON.stringify(payload));
+  if (size <= maxPayloadBytes) return;
+  const placeholderBytes = Buffer.byteLength(JSON.stringify(omittedImagePlaceholder));
+  for (const ref of imageRefs) {
+    if (size <= maxPayloadBytes) break;
+    const removedBytes = Buffer.byteLength(JSON.stringify(ref.content[ref.index]));
+    ref.content[ref.index] = omittedImagePlaceholder;
+    size -= removedBytes - placeholderBytes;
+  }
+}
+
+export function toChatCompletionsRequest(body, { maxPayloadBytes = defaultMaxChatPayloadBytes } = {}) {
   const model = body.model.trim();
   const spec = chatCompletionsModels.get(model);
   if (!spec) throw bridgeError(400, 'unsupported_model', 'The requested model is not configured for Chat Completions bridging.');
@@ -294,6 +323,9 @@ export function toChatCompletionsRequest(body) {
 
   let pendingReasoningText = '';
   let pendingReasoningOpaque;
+  let pendingToolCallIds = new Set();
+  let pendingToolImages = [];
+  let deferredPostToolMessages = [];
 
   const consumePendingReasoning = target => {
     if (pendingReasoningText && !target.reasoning_text) target.reasoning_text = pendingReasoningText;
@@ -304,6 +336,17 @@ export function toChatCompletionsRequest(body) {
   const clearPendingReasoning = () => {
     pendingReasoningText = '';
     pendingReasoningOpaque = undefined;
+  };
+  const flushPostToolQueue = () => {
+    pendingToolCallIds.clear();
+    if (pendingToolImages.length) {
+      messages.push({ role: 'user', content: pendingToolImages });
+      pendingToolImages = [];
+    }
+    if (deferredPostToolMessages.length) {
+      messages.push(...deferredPostToolMessages);
+      deferredPostToolMessages = [];
+    }
   };
 
   if (typeof body.input === 'string') {
@@ -342,23 +385,50 @@ export function toChatCompletionsRequest(body) {
           prev.tool_calls = [...(prev.tool_calls || []), call];
           consumePendingReasoning(prev);
         } else {
+          flushPostToolQueue();
           const msg = { role: 'assistant', content: null, tool_calls: [call] };
           consumePendingReasoning(msg);
           messages.push(msg);
         }
+        pendingToolCallIds.add(call.id);
         continue;
       }
 
       if (item.type === 'function_call_output' || item.type === 'custom_tool_call_output') {
         clearPendingReasoning();
-        const content = Array.isArray(item.output)
-          ? convertContentParts(item.output, { allowArray: true })
-          : typeof item.output === 'string' ? item.output : JSON.stringify(item.output ?? '');
+        let content;
+        if (Array.isArray(item.output)) {
+          const converted = convertContentParts(item.output, { allowArray: true });
+          if (Array.isArray(converted)) {
+            const textParts = [];
+            const imageParts = [];
+            for (const part of converted) {
+              if (part.type === 'text') textParts.push(part.text);
+              else imageParts.push(part);
+            }
+            if (imageParts.length > 0) {
+              // Copilot rejects large image payloads inside role:"tool" messages; carry them in a follow-up user message.
+              const label = item.call_id ? `Image output from tool call ${item.call_id}:` : 'Image output from tool call:';
+              pendingToolImages.push({ type: 'text', text: label }, ...imageParts);
+              content = textParts.join('') || 'Image output attached in the following user message.';
+            } else {
+              content = textParts.join('');
+            }
+          } else {
+            content = converted;
+          }
+        } else {
+          content = typeof item.output === 'string' ? item.output : JSON.stringify(item.output ?? '');
+        }
         messages.push({
           role: 'tool',
           tool_call_id: item.call_id,
           content,
         });
+        pendingToolCallIds.delete(item.call_id);
+        if (pendingToolCallIds.size === 0) {
+          flushPostToolQueue();
+        }
         continue;
       }
 
@@ -367,15 +437,22 @@ export function toChatCompletionsRequest(body) {
         if (!['system', 'developer', 'user', 'assistant'].includes(role)) continue;
         const content = convertContentParts(item.content, { allowArray: role === 'user' });
         if (role === 'assistant') {
+          flushPostToolQueue();
           const msg = { role: 'assistant', content };
           consumePendingReasoning(msg);
           messages.push(msg);
+        } else if (pendingToolCallIds.size > 0) {
+          // Keep role:"tool" replies contiguous for parallel tool calls (e.g. interleaved Codex image resize notices).
+          clearPendingReasoning();
+          deferredPostToolMessages.push({ role, content });
         } else {
           clearPendingReasoning();
+          flushPostToolQueue();
           messages.push({ role, content });
         }
       }
     }
+    flushPostToolQueue();
   }
 
   const payload = {
@@ -398,6 +475,8 @@ export function toChatCompletionsRequest(body) {
   if (body.stop !== undefined) payload.stop = body.stop;
   const responseFormat = translateResponseFormat(body.text);
   if (responseFormat) payload.response_format = responseFormat;
+
+  pruneOldImagesIfNeeded(payload, maxPayloadBytes);
 
   return { payload, toolMap };
 }

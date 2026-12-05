@@ -159,17 +159,94 @@ test('translates Responses request fields, tools, reasoning effort, images, and 
   assert.deepEqual(payload.messages[6], {
     role: 'tool',
     tool_call_id: 'c1',
+    content: 'done',
+  });
+  assert.deepEqual(payload.messages[7], { role: 'tool', tool_call_id: 'c2', content: 'patched' });
+  assert.deepEqual(payload.messages[8], {
+    role: 'user',
     content: [
-      { type: 'text', text: 'done' },
+      { type: 'text', text: 'Image output from tool call c1:' },
       { type: 'image_url', image_url: { url: 'data:image/png;base64,BB==' } },
     ],
   });
-  assert.deepEqual(payload.messages[7], { role: 'tool', tool_call_id: 'c2', content: 'patched' });
+
+  // Image-only tool output emits a placeholder tool string and flushes before subsequent assistant/user turns.
+  const imageOnly = toChatCompletionsRequest({
+    model: 'gemini-4-neon',
+    input: [
+      { type: 'function_call', call_id: 'c_img', name: 'view_image', arguments: '{"path":"shot.png"}' },
+      { type: 'function_call_output', call_id: 'c_img', output: [{ type: 'input_image', image_url: 'data:image/png;base64,CC==', detail: 'high' }] },
+      { type: 'reasoning', summary: [{ type: 'summary_text', text: 'Saw screenshot.' }], encrypted_content: 'SIG_AFTER_IMG' },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Looks good.' }] },
+    ],
+  }).payload;
+  assert.deepEqual(imageOnly.messages, [
+    { role: 'assistant', content: null, tool_calls: [{ id: 'c_img', type: 'function', function: { name: 'view_image', arguments: '{"path":"shot.png"}' } }] },
+    { role: 'tool', tool_call_id: 'c_img', content: 'Image output attached in the following user message.' },
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: 'Image output from tool call c_img:' },
+        { type: 'image_url', image_url: { url: 'data:image/png;base64,CC==', detail: 'high' } },
+      ],
+    },
+    { role: 'assistant', content: 'Looks good.', reasoning_text: 'Saw screenshot.', reasoning_opaque: 'SIG_AFTER_IMG' },
+  ]);
 
   // Verify remaining effort mappings.
   assert.equal(toChatCompletionsRequest({ model: 'gemini-4-neon', input: 'hi', reasoning: { effort: 'minimal' } }).payload.reasoning_effort, 'low');
   assert.equal(toChatCompletionsRequest({ model: 'gemini-4-neon', input: 'hi', reasoning: { effort: 'none' } }).payload.reasoning_effort, undefined);
   assert.equal(toChatCompletionsRequest({ model: 'gemini-4-neon', input: 'hi', reasoning: { effort: 'ultra' } }).payload.reasoning_effort, 'xhigh');
+});
+
+test('prunes oldest inline images when Chat Completions payload exceeds maxPayloadBytes', () => {
+  const bigA = 'data:image/png;base64,' + 'A'.repeat(2000);
+  const bigB = 'data:image/png;base64,' + 'B'.repeat(2000);
+  const bigC = 'data:image/png;base64,' + 'C'.repeat(2000);
+  const { payload } = toChatCompletionsRequest({
+    model: 'gemini-4-neon',
+    input: [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'first' }, { type: 'input_image', image_url: bigA }] },
+      { type: 'function_call', call_id: 'c1', name: 'view_image', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'c1', output: [{ type: 'input_image', image_url: bigB }] },
+      { type: 'function_call', call_id: 'c2', name: 'view_image', arguments: '{}' },
+      { type: 'function_call_output', call_id: 'c2', output: [{ type: 'input_image', image_url: bigC }] },
+    ],
+  }, { maxPayloadBytes: 3500 });
+
+  assert.ok(Buffer.byteLength(JSON.stringify(payload)) <= 3500);
+  // Oldest two images are replaced with placeholders; newest image is preserved.
+  assert.equal(payload.messages[0].content[1].type, 'text');
+  assert.match(payload.messages[0].content[1].text, /Earlier image omitted/);
+  assert.equal(payload.messages[3].content[1].type, 'text');
+  assert.match(payload.messages[3].content[1].text, /Earlier image omitted/);
+  assert.deepEqual(payload.messages[6].content[1], { type: 'image_url', image_url: { url: bigC } });
+});
+
+test('keeps parallel tool outputs contiguous when developer notices are interleaved', () => {
+  const { payload } = toChatCompletionsRequest({
+    model: 'gemini-4-neon',
+    input: [
+      { type: 'function_call', call_id: 'c1', name: 'view_image', arguments: '{"path":"a.png"}' },
+      { type: 'function_call', call_id: 'c2', name: 'view_image', arguments: '{"path":"b.png"}' },
+      { type: 'function_call_output', call_id: 'c1', output: [{ type: 'input_image', image_url: 'data:image/png;base64,AA==' }] },
+      { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'resized a.png' }] },
+      { type: 'function_call_output', call_id: 'c2', output: [{ type: 'input_image', image_url: 'data:image/png;base64,BB==' }] },
+      { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'resized b.png' }] },
+    ],
+  });
+
+  assert.deepEqual(payload.messages.map(m => m.role), ['assistant', 'tool', 'tool', 'user', 'developer', 'developer']);
+  assert.equal(payload.messages[1].tool_call_id, 'c1');
+  assert.equal(payload.messages[2].tool_call_id, 'c2');
+  assert.deepEqual(payload.messages[3].content, [
+    { type: 'text', text: 'Image output from tool call c1:' },
+    { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } },
+    { type: 'text', text: 'Image output from tool call c2:' },
+    { type: 'image_url', image_url: { url: 'data:image/png;base64,BB==' } },
+  ]);
+  assert.equal(payload.messages[4].content, 'resized a.png');
+  assert.equal(payload.messages[5].content, 'resized b.png');
 });
 
 test('rejects unsupported endpoints, stateful params, and hosted tools for gemini-4-neon before contacting Copilot', async t => {
