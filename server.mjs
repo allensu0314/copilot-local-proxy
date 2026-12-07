@@ -1,4 +1,5 @@
 import http from 'node:http';
+import https from 'node:https';
 import { timingSafeEqual, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { existsSync, readdirSync, appendFileSync, renameSync, statSync } from 'node:fs';
@@ -10,6 +11,7 @@ import { finished, pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { once } from 'node:events';
 import { channel } from 'node:diagnostics_channel';
+import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import {
   chatCompletionToResponse,
   chatCompletionsToResponsesStream,
@@ -73,6 +75,134 @@ class ProxyError extends Error {
     this.status = status;
     this.code = code;
   }
+}
+
+export function createUpstreamFetch({ connectTimeoutMs = 10_000, httpsAgent, httpAgent } = {}) {
+  return (url, init = {}) => new Promise((resolveResponse, rejectResponse) => {
+    const signal = init.signal;
+    if (signal?.aborted) {
+      rejectResponse(signal.reason);
+      return;
+    }
+    const target = new URL(url);
+    const isHttps = target.protocol === 'https:';
+    const transport = isHttps ? https : http;
+    const headers = { ...init.headers };
+    const body = init.body === undefined || init.body === null
+      ? undefined
+      : Buffer.isBuffer(init.body) ? init.body : Buffer.from(String(init.body));
+    if (body !== undefined && !Object.keys(headers).some(key => key.toLowerCase() === 'content-length')) {
+      headers['content-length'] = String(body.byteLength);
+    }
+    let settled = false;
+    let connected = false;
+    let connectTimer;
+    let responseStream;
+    const clearConnectTimer = () => {
+      if (connectTimer !== undefined) {
+        clearTimeout(connectTimer);
+        connectTimer = undefined;
+      }
+    };
+    const cleanupAbort = () => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+    const fail = error => {
+      clearConnectTimer();
+      if (!connected && error && typeof error === 'object') {
+        failedConnections.add(error);
+      }
+      if (!settled) {
+        settled = true;
+        cleanupAbort();
+        rejectResponse(error);
+      } else if (responseStream && !responseStream.destroyed) {
+        responseStream.destroy(error);
+      }
+    };
+    const req = transport.request({
+      protocol: target.protocol,
+      hostname: target.hostname,
+      port: target.port || undefined,
+      path: target.pathname + target.search,
+      method: init.method || 'GET',
+      headers,
+      agent: isHttps ? httpsAgent : httpAgent,
+      timeout: 0,
+    });
+    const onAbort = () => {
+      const reason = signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+      clearConnectTimer();
+      if (responseStream && !responseStream.destroyed) responseStream.destroy(reason);
+      if (!req.destroyed) req.destroy(reason);
+      if (!settled) {
+        settled = true;
+        rejectResponse(reason);
+      }
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    req.once('socket', socket => {
+      socket.setTimeout(0);
+      if (!socket.connecting) {
+        connected = true;
+        return;
+      }
+      const connectEvent = isHttps ? 'secureConnect' : 'connect';
+      const onConnect = () => {
+        connected = true;
+        clearConnectTimer();
+      };
+      socket.once(connectEvent, onConnect);
+      socket.once('close', () => {
+        socket.off(connectEvent, onConnect);
+        clearConnectTimer();
+      });
+      if (connectTimeoutMs > 0 && Number.isFinite(connectTimeoutMs)) {
+        connectTimer = setTimeout(() => {
+          const error = Object.assign(new Error('Upstream connect timeout'), { code: 'UND_ERR_CONNECT_TIMEOUT' });
+          failedConnections.add(error);
+          req.destroy(error);
+        }, connectTimeoutMs);
+        connectTimer.unref();
+      }
+    });
+    req.on('error', fail);
+    req.once('response', res => {
+      connected = true;
+      clearConnectTimer();
+      if (init.redirect === 'error' && [301, 302, 303, 307, 308].includes(res.statusCode)) {
+        res.resume();
+        req.destroy();
+        fail(new TypeError('Unexpected redirect'));
+        return;
+      }
+      const responseHeaders = new Headers();
+      for (let i = 0; i < res.rawHeaders.length; i += 2) {
+        responseHeaders.append(res.rawHeaders[i], res.rawHeaders[i + 1]);
+      }
+      let stream = res;
+      const encoding = res.headers['content-encoding']?.trim().toLowerCase();
+      if (encoding === 'gzip') stream = res.pipe(createGunzip());
+      else if (encoding === 'deflate') stream = res.pipe(createInflate());
+      else if (encoding === 'br') stream = res.pipe(createBrotliDecompress());
+      if (stream !== res) {
+        res.once('error', error => { if (!stream.destroyed) stream.destroy(error); });
+        stream.once('close', () => { if (!res.destroyed) res.destroy(); });
+      }
+      responseStream = stream;
+      stream.once('close', cleanupAbort);
+      stream.once('end', cleanupAbort);
+      settled = true;
+      resolveResponse({
+        status: res.statusCode ?? 0,
+        ok: (res.statusCode ?? 0) >= 200 && (res.statusCode ?? 0) < 300,
+        headers: responseHeaders,
+        body: Readable.toWeb(stream),
+      });
+    });
+    if (body !== undefined) req.end(body);
+    else req.end();
+  });
 }
 
 export function createTokenSource(readToken, ttlMs = 300_000) {
@@ -230,6 +360,10 @@ function canRetryStream(body) {
       body.tools.every(isClientSideTool)));
 }
 
+// SSE comments (: keepalive) are discarded by Codex's eventsource-stream without
+// resetting its stream_idle_timeout_ms; emit a dispatched JSON event instead.
+const keepaliveEvent = 'event: keepalive\ndata: {"type":"keepalive"}\n\n';
+
 async function* responseEvents(body, { signal, heartbeatMs, state, deferPrefix = false }) {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -240,6 +374,7 @@ async function* responseEvents(body, { signal, heartbeatMs, state, deferPrefix =
   let ended = false;
   let prefix = [];
   let prefixBytes = 0;
+  let lastEventSentAt = Date.now();
   function inspect(frame) {
     const lines = frame.split(/\r\n|\r|\n/);
     const data = lines
@@ -285,24 +420,29 @@ async function* responseEvents(body, { signal, heartbeatMs, state, deferPrefix =
     yield* prefix;
     prefix = [];
     prefixBytes = 0;
+    lastEventSentAt = Date.now();
     yield frame;
   }
   try {
     while (true) {
       if (!ended) {
         pendingRead ??= reader.read();
+        const waitMs = buffer ? heartbeatMs : Math.max(0, heartbeatMs - (Date.now() - lastEventSentAt));
         const heartbeat = new AbortController();
         let next;
         try {
           next = await Promise.race([
             pendingRead,
-            delay(heartbeatMs, null, { signal: AbortSignal.any([signal, heartbeat.signal]) }),
+            delay(waitMs, null, { signal: AbortSignal.any([signal, heartbeat.signal]) }),
           ]);
         } finally { heartbeat.abort(); }
         signal.throwIfAborted();
         if (next === null) {
-          // Comments are only safe between events, never inside partial JSON.
-          if (!buffer) yield ': keepalive\n\n';
+          // Keepalive events are only safe between frames, never inside partial JSON.
+          if (!buffer) {
+            lastEventSentAt = Date.now();
+            yield keepaliveEvent;
+          }
           continue;
         }
         pendingRead = undefined;
@@ -351,12 +491,26 @@ async function* responseEvents(body, { signal, heartbeatMs, state, deferPrefix =
 }
 
 export function createProxy({
-  localToken, getProviderToken, fetchImpl = fetch, log = () => {},
+  localToken, getProviderToken, fetchImpl, log = () => {},
   maxBodyBytes = 128 * 1024 * 1024, maxConcurrent = 8, timeoutMs = 600_000,
   maxQueued = 8, queueTimeoutMs = 15_000, heartbeatMs = 15_000,
   connectionRetryDelaysMs = [250, 1_000, 4_000, 10_000, 20_000],
 }) {
   if (typeof localToken !== 'string' || localToken.length < 32) throw new Error('A strong local bearer key is required.');
+  let httpsAgent;
+  let httpAgent;
+  if (!fetchImpl) {
+    const agentOptions = {
+      keepAlive: true,
+      keepAliveMsecs: 15_000,
+      maxSockets: 32,
+      maxFreeSockets: 16,
+      ...(process.env.NODE_USE_ENV_PROXY === '1' ? { proxyEnv: process.env } : {}),
+    };
+    httpsAgent = new https.Agent(agentOptions);
+    httpAgent = new http.Agent(agentOptions);
+    fetchImpl = createUpstreamFetch({ httpsAgent, httpAgent });
+  }
   const expected = Buffer.from(`Bearer ${localToken}`);
   let active = 0;
   const waiting = new Set();
@@ -706,6 +860,12 @@ export function createProxy({
   server.requestTimeout = 30_000;
   server.keepAliveTimeout = 5_000;
   server.maxRequestsPerSocket = 100;
+  if (httpsAgent || httpAgent) {
+    server.once('close', () => {
+      httpsAgent?.destroy();
+      httpAgent?.destroy();
+    });
+  }
   return server;
 }
 

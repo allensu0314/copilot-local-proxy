@@ -132,6 +132,88 @@ test('installed Codex recovers connection and early stream failures and surfaces
     }
   });
 
+test('installed Codex stays connected across long silent reasoning pauses via proxy SSE keepalive events',
+  { skip: process.platform !== 'win32' }, async t => {
+    const powershell = join(process.env.ProgramFiles, 'PowerShell', '7', 'pwsh.exe');
+    const { stdout } = await execute(powershell, ['-NoProfile', '-NonInteractive', '-Command',
+      "$app = Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1; " +
+      "if ($app) { Join-Path $app.InstallLocation 'app\\resources\\codex.exe' }"],
+    { windowsHide: true, timeout: 15_000 });
+    const cli = stdout.trim();
+    if (!cli) { t.skip('Codex desktop is not installed'); return; }
+    const root = await mkdtemp(join(tmpdir(), 'copilot-proxy-codex-keepalive-test-'));
+    const localToken = 'synthetic-proxy-keepalive-test-key-only';
+    const encoder = new TextEncoder();
+    const sse = data => encoder.encode(`event: ${data.type}\ndata: ${JSON.stringify(data)}\n\n`);
+    const server = createProxy({
+      localToken, getProviderToken: async () => 'synthetic-provider-key',
+      heartbeatMs: 250,
+      fetchImpl: async url => {
+        if (url.endsWith('/models')) return Response.json({ data: [{ id: 'gpt-6.1-sol' }] });
+        const base = { id: 'resp_idle', object: 'response', status: 'in_progress', model: 'gpt-6.1-sol', output: [] };
+        const msg = { id: 'msg_idle', type: 'message', status: 'completed', role: 'assistant',
+          content: [{ type: 'output_text', text: 'STILL_CONNECTED', annotations: [] }] };
+        let timer1;
+        let timer2;
+        return new Response(new ReadableStream({
+          start(c) {
+            // Pause longer than Codex's stream_idle_timeout_ms before first committed output,
+            // then pause again mid-reasoning before emitting the final answer.
+            timer1 = setTimeout(() => {
+              c.enqueue(sse({ type: 'response.created', response: base }));
+              c.enqueue(sse({ type: 'response.in_progress', response: base }));
+              c.enqueue(sse({ type: 'response.output_item.added', output_index: 0, item: { id: 'rs_idle', type: 'reasoning', summary: [] } }));
+              c.enqueue(sse({ type: 'response.reasoning_summary_part.added', item_id: 'rs_idle', output_index: 0, summary_index: 0, part: { type: 'summary_text', text: '' } }));
+              c.enqueue(sse({ type: 'response.reasoning_summary_text.delta', item_id: 'rs_idle', output_index: 0, summary_index: 0, delta: 'Thinking...' }));
+              timer2 = setTimeout(() => {
+                c.enqueue(sse({ type: 'response.reasoning_summary_text.done', item_id: 'rs_idle', output_index: 0, summary_index: 0, text: 'Thinking...' }));
+                c.enqueue(sse({ type: 'response.reasoning_summary_part.done', item_id: 'rs_idle', output_index: 0, summary_index: 0, part: { type: 'summary_text', text: 'Thinking...' } }));
+                c.enqueue(sse({ type: 'response.output_item.done', output_index: 0, item: { id: 'rs_idle', type: 'reasoning', summary: [{ type: 'summary_text', text: 'Thinking...' }] } }));
+                c.enqueue(sse({ type: 'response.output_item.added', output_index: 1, item: { ...msg, status: 'in_progress', content: [] } }));
+                c.enqueue(sse({ type: 'response.output_text.delta', item_id: 'msg_idle', output_index: 1, content_index: 0, delta: 'STILL_CONNECTED' }));
+                c.enqueue(sse({ type: 'response.output_item.done', output_index: 1, item: msg }));
+                c.enqueue(sse({ type: 'response.completed', response: { ...base, status: 'completed', output: [msg] } }));
+                c.close();
+              }, 1600);
+            }, 1600);
+          },
+          cancel() {
+            clearTimeout(timer1);
+            clearTimeout(timer2);
+          },
+        }), { headers: { 'content-type': 'text/event-stream' } });
+      },
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    try {
+      const keyPath = join(root, 'synthetic-local-key');
+      const configPath = join(root, 'synthetic-installation.json');
+      await writeFile(keyPath, localToken);
+      await writeFile(configPath, JSON.stringify({ port: server.address().port, localTokenPath: keyPath }));
+      const profile = providerConfiguration({ port: server.address().port, configPath })
+        .replace('stream_max_retries = 0\n', 'stream_max_retries = 0\nstream_idle_timeout_ms = 1100\n');
+      await writeFile(join(root, 'keepalive-test.config.toml'), profile);
+      const args = ['exec', '--skip-git-repo-check', '--ephemeral', '--json', '--profile', 'keepalive-test',
+        'Synthetic SSE keepalive test. Do not execute tools.'];
+      const run = execute(cli, args, {
+        cwd: root, windowsHide: true, timeout: 30_000,
+        env: { ...process.env, CODEX_HOME: root },
+      });
+      run.child.stdin.end();
+      const { stdout } = await run;
+      const events = stdout.trim().split('\n').map(line => JSON.parse(line));
+      assert.ok(events.some(e => e.type === 'turn.completed'), stdout);
+      assert.ok(events.some(e => e.type === 'item.completed' &&
+        e.item.type === 'agent_message' && e.item.text === 'STILL_CONNECTED'), stdout);
+      assert.equal(events.some(e => e.type === 'error' || e.type === 'turn.failed'), false, stdout);
+    } finally {
+      server.closeAllConnections();
+      await new Promise(resolveClose => server.close(resolveClose));
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+
 test('desktop integration backs up config, is idempotent, and restores only owned top-level settings',
   { skip: process.platform !== 'win32' }, async () => {
     const root = await mkdtemp(join(tmpdir(), 'copilot-proxy-desktop-test-'));

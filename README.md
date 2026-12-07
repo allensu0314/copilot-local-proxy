@@ -237,7 +237,12 @@ are rejected, with no CORS permission. Only the fixed Copilot upstream is used,
 redirects are forbidden, and client headers are not forwarded. Requests are
 limited to 16 MiB, eight active operations, a 30-second upload, and ten minutes
 overall. Streaming uses backpressure and cancels upstream on client disconnect.
-SSE comments keep idle streams alive every 15 seconds between events. Each
+Upstream requests use Node's `node:https` transport with a 10-second connect
+timeout and no 5-minute undici headers/body timeout, so long reasoning pauses
+remain governed by the ten-minute overall deadline. Dispatched SSE `keepalive`
+events (`event: keepalive`) keep idle streams alive every 15 seconds between
+events so Codex's `stream_idle_timeout_ms` resets even when the model thinks
+silently (unlike SSE comments, which Codex's parser discards). Each
 event is buffered only until its delimiter (up to 16 MiB). For eligible early
 stream recovery, up to 1 MiB of initial lifecycle/reasoning-item events is also
 held until the first non-prefix event; the whole response is never buffered.

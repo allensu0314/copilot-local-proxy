@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { get } from 'node:http';
+import { createServer as createHttpServer, get } from 'node:http';
 import { createServer as createTcpServer } from 'node:net';
 import { channel } from 'node:diagnostics_channel';
-import { createProxy, createTokenSource, githubTokenSource } from './server.mjs';
+import { createProxy, createTokenSource, createUpstreamFetch, githubTokenSource } from './server.mjs';
 
 const localToken = 'synthetic-local-test-key-not-a-real-credential';
 const headers = { authorization: `Bearer ${localToken}`, 'content-type': 'application/json' };
@@ -764,7 +764,7 @@ test('early stream retry backoff respects the original deadline and client cance
   });
 });
 
-test('heartbeats keep idle streams alive but are never inserted into partially received events', async t => {
+test('heartbeats keep idle streams alive with dispatched SSE events without splitting partial frames', async t => {
   let upstream;
   const { post } = await fixture(t, {
     heartbeatMs: 10,
@@ -775,12 +775,148 @@ test('heartbeats keep idle streams alive but are never inserted into partially r
   const r = await post();
   const reader = r.body.getReader();
   const decoder = new TextDecoder();
-  assert.equal(decoder.decode((await reader.read()).value), ': keepalive\n\n');
+  assert.equal(decoder.decode((await reader.read()).value), 'event: keepalive\ndata: {"type":"keepalive"}\n\n');
   upstream.enqueue(new TextEncoder().encode('data: {"type":"response.com'));
   await new Promise(resolve => setTimeout(resolve, 35));
   upstream.enqueue(new TextEncoder().encode('pleted"}\n\n'));
   assert.equal(decoder.decode((await reader.read()).value), 'data: {"type":"response.completed"}\n\n');
   assert.equal((await reader.read()).done, true);
+});
+
+test('frequent upstream SSE comments do not suppress proxy keepalive events', async t => {
+  let upstream;
+  let ticks = 0;
+  const { post } = await fixture(t, {
+    heartbeatMs: 40,
+    fetchImpl: async () => new Response(new ReadableStream({
+      start(c) {
+        upstream = c;
+        const interval = setInterval(() => {
+          if (++ticks <= 5) c.enqueue(new TextEncoder().encode(': ping\n\n'));
+          else {
+            clearInterval(interval);
+            c.enqueue(new TextEncoder().encode('data: {"type":"response.completed"}\n\n'));
+            c.close();
+          }
+        }, 15);
+        interval.unref();
+      },
+    }), { headers: { 'content-type': 'text/event-stream' } }),
+  });
+  const text = await (await post()).text();
+  assert.ok(text.includes('event: keepalive\ndata: {"type":"keepalive"}\n\n'), text);
+  assert.ok(text.includes('data: {"type":"response.completed"}\n\n'), text);
+});
+
+test('upstream HTTP/HTTPS transport enforces connect timeout, retries pre-send TLS resets, rejects redirects, and streams without body timeout', async t => {
+  const upstreamFetch = createUpstreamFetch({ connectTimeoutMs: 50 });
+
+  await t.test('retries TLS-handshake reset before send', async t => {
+    const peer = createTcpServer(socket => { socket.once('data', () => socket.destroy()); });
+    peer.listen(0, '127.0.0.1');
+    await once(peer, 'listening');
+    t.after(() => new Promise(resolve => peer.close(resolve)));
+    const logs = [];
+    let calls = 0;
+    const { post } = await fixture(t, {
+      log: entry => logs.push(entry),
+      fetchImpl: async (_, init) => {
+        if (++calls === 3) return new Response('{}');
+        return upstreamFetch(`https://127.0.0.1:${peer.address().port}/responses`, init);
+      },
+    });
+    assert.equal((await post()).status, 200);
+    assert.equal(calls, 3);
+    assert.equal(logs.filter(e => e.event === 'upstream_connection_error' && e.phase === 'connect' && e.retrying).length, 2);
+  });
+
+  await t.test('does not retry resets after HTTP headers are sent', async t => {
+    let receivedHttp = false;
+    const peer = createTcpServer(socket => {
+      socket.once('data', data => {
+        receivedHttp = data.toString().startsWith('POST ');
+        socket.destroy();
+      });
+    });
+    peer.listen(0, '127.0.0.1');
+    await once(peer, 'listening');
+    t.after(() => new Promise(resolve => peer.close(resolve)));
+    let calls = 0;
+    const logs = [];
+    const { post } = await fixture(t, {
+      log: entry => logs.push(entry),
+      fetchImpl: (_, init) => {
+        calls++;
+        return upstreamFetch(`http://127.0.0.1:${peer.address().port}/responses`, init);
+      },
+    });
+    assert.equal((await post()).status, 502);
+    assert.equal(receivedHttp, true);
+    assert.equal(calls, 1);
+    assert.equal(logs[0].phase, 'unknown');
+    assert.equal(logs[0].retrying, false);
+  });
+
+  await t.test('times out stalled TLS handshake with UND_ERR_CONNECT_TIMEOUT and retries', async t => {
+    const sockets = new Set();
+    const peer = createTcpServer(socket => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+    });
+    peer.listen(0, '127.0.0.1');
+    await once(peer, 'listening');
+    t.after(() => {
+      for (const s of sockets) s.destroy();
+      return new Promise(resolve => peer.close(resolve));
+    });
+    let calls = 0;
+    const logs = [];
+    const { post } = await fixture(t, {
+      log: entry => logs.push(entry),
+      fetchImpl: (_, init) => {
+        if (++calls === 2) return Promise.resolve(new Response('{}'));
+        return upstreamFetch(`https://127.0.0.1:${peer.address().port}/responses`, init);
+      },
+    });
+    assert.equal((await post()).status, 200);
+    assert.equal(calls, 2);
+    assert.equal(logs[0].reason, 'UND_ERR_CONNECT_TIMEOUT');
+    assert.equal(logs[0].phase, 'connect');
+    assert.equal(logs[0].retrying, true);
+  });
+
+  await t.test('rejects redirects and cancels upstream on terminal SSE event', async t => {
+    let sawClose = false;
+    const upstreamServer = createHttpServer((req, res) => {
+      if (req.url === '/redirect') {
+        res.writeHead(302, { location: 'https://example.test/' });
+        res.end();
+        return;
+      }
+      req.resume();
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('data: {"type":"response.completed"}\n\n');
+      res.once('close', () => { sawClose = true; });
+    });
+    upstreamServer.listen(0, '127.0.0.1');
+    await once(upstreamServer, 'listening');
+    t.after(() => {
+      upstreamServer.closeAllConnections();
+      return new Promise(resolve => upstreamServer.close(resolve));
+    });
+    await assert.rejects(
+      upstreamFetch(`http://127.0.0.1:${upstreamServer.address().port}/redirect`, { redirect: 'error' }),
+      { name: 'TypeError' },
+    );
+    const { post } = await fixture(t, {
+      timeoutMs: 2_000,
+      fetchImpl: (_, init) => upstreamFetch(`http://127.0.0.1:${upstreamServer.address().port}/responses`, init),
+    });
+    const text = await (await post()).text();
+    assert.equal(text, 'data: {"type":"response.completed"}\n\n');
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(sawClose, true);
+  });
 });
 
 test('an idle streaming deadline emits a timeout error and cancels the upstream read', async t => {
