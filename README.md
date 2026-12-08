@@ -237,9 +237,12 @@ are rejected, with no CORS permission. Only the fixed Copilot upstream is used,
 redirects are forbidden, and client headers are not forwarded. Requests are
 limited to 16 MiB, eight active operations, a 30-second upload, and ten minutes
 overall. Streaming uses backpressure and cancels upstream on client disconnect.
-Upstream requests use Node's `node:https` transport with a 10-second connect
-timeout and no 5-minute undici headers/body timeout, so long reasoning pauses
-remain governed by the ten-minute overall deadline. Dispatched SSE `keepalive`
+Upstream requests use Node's HTTP/1.1 `node:https` transport (per-request
+connections rather than Node 26's multiplexed HTTP/2 `fetch`, with active TCP
+keepalive, 15-second idle pool eviction, a 10-second connect timeout, and no
+5-minute undici headers/body timeout), so one stalled stream cannot cascade-fail
+concurrent requests and long reasoning pauses remain governed by the ten-minute
+overall deadline. Dispatched SSE `keepalive`
 events (`event: keepalive`) keep idle streams alive every 15 seconds between
 events so Codex's `stream_idle_timeout_ms` resets even when the model thinks
 silently (unlike SSE comments, which Codex's parser discards). Each
@@ -259,10 +262,11 @@ Copilot can still truncate a generation upstream. A stateless `POST /v1/response
 with `store: false`, no conversation/previous-response reference, no background
 execution, and only client-side function/custom tools (or no tools) can recover
 from an early EOF or transient body reset up to twice. Initial
-`response.created`, `response.in_progress`, and reasoning-item added/done events
-are withheld and discarded on retry, so only the successful attempt's response
-ID and prefix reach Codex. Heartbeats continue during initial reasoning.
-Any text/reasoning delta, tool-call event, unknown event, or prefix-buffer
+`response.created`, `response.in_progress`, reasoning-item added/done, and
+reasoning-summary events (up to 1 MiB) are withheld and discarded on retry, so
+only the successful attempt's response ID and reasoning prefix reach Codex.
+Dispatched `keepalive` events continue during initial reasoning.
+Any assistant text delta, tool-call event, unknown event, or prefix-buffer
 overflow commits the attempt and permanently disables stream retries.
 Stored/stateful/background requests, hosted tools, native terminal failures,
 HTTP errors, and provider error envelopes are never regenerated.

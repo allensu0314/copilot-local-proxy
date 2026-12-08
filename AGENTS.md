@@ -108,3 +108,32 @@ which verification steps passed. For interactive CLI use, run
 `node manage.mjs codex` from the checkout. For desktop use, start a new local
 Codex chat in the app. The managed uninstall command is `node manage.mjs uninstall`.
 Stop any manually started foreground process before uninstalling.
+
+## Development and deployment convention
+
+Every fix or code change made in a turn must be tested, committed, pushed to
+remote `master`, and deployed to the local running proxy automatically before
+finishing the turn (without waiting for a separate follow-up request):
+
+1. Run `npm test` and confirm all applicable tests pass.
+2. Commit the changes on the current branch and push to remote `master`
+   (`git push origin HEAD:master`). On machines where an injected Copilot git
+   credential helper lacks push rights to `allensu0314/copilot-local-proxy`,
+   retry the push with Git Credential Manager (`credential.https://github.com.helper=manager`
+   and `GH_TOKEN` unset).
+3. Deploy the pushed commit to the live local proxy installation so the running
+   service immediately runs the latest commit:
+   - Never point `installation.json` at a temporary git worktree path.
+   - On Windows, when `%LOCALAPPDATA%\CopilotProxy\installation.json` points to
+     a versioned release directory under `%LOCALAPPDATA%\CopilotProxy\releases\<sha>`,
+     extract the committed revision to `%LOCALAPPDATA%\CopilotProxy\releases\<new-sha>`
+     (e.g. via `git archive`), stop the managed `CopilotProxy` scheduled task,
+     migrate ownership to `<new-sha>` while preserving `local-key.dpapi` and
+     `desktop-integration.json`, and run `<new-sha>\install.ps1` (with `-Port`
+     and `-Desktop` if desktop integration is enabled).
+   - On Linux/macOS (or a permanent checkout installation), pull/update the
+     installed checkout to `master` and rerun `node manage.mjs install`
+     (with `--desktop` if enabled).
+4. Verify `/health`, confirm `installation.json` and the running worker process
+   match the new commit, and run the installed Codex smoke test.
+

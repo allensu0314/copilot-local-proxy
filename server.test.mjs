@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { createServer as createHttpServer, get } from 'node:http';
+import { Agent as HttpAgent, createServer as createHttpServer, get } from 'node:http';
 import { createServer as createTcpServer } from 'node:net';
 import { channel } from 'node:diagnostics_channel';
-import { createProxy, createTokenSource, createUpstreamFetch, githubTokenSource } from './server.mjs';
+import { createProxy, createTokenSource, createUpstreamAgent, createUpstreamFetch, githubTokenSource } from './server.mjs';
 
 const localToken = 'synthetic-local-test-key-not-a-real-credential';
 const headers = { authorization: `Bearer ${localToken}`, 'content-type': 'application/json' };
@@ -631,10 +631,78 @@ test('stateless early stream recovery stops after three attempts without inventi
   assert.equal(logs.at(-1).terminal_event, undefined);
 });
 
-test('delivered text, reasoning, tool-call events, unknown events, and large prefixes are never replayed', async t => {
+test('a stateless stream truncated or reset during reasoning summary recovers without leaking the failed prefix', async t => {
+  for (const mode of ['eof', 'ECONNRESET', 'ERR_SSL_UNEXPECTED_EOF_WHILE_READING']) {
+    await t.test(mode, async t => {
+      const logs = [];
+      let calls = 0;
+      const discardedReasoning = reasoningPrefix('discarded') +
+        sse({ type: 'response.reasoning_summary_part.added', item_id: 'discarded_reasoning', output_index: 0, summary_index: 0, part: { type: 'summary_text', text: '' } }) +
+        sse({ type: 'response.reasoning_summary_text.delta', item_id: 'discarded_reasoning', output_index: 0, summary_index: 0, delta: 'Thinking attempt 1...' }) +
+        sse({ type: 'response.reasoning_summary_text.done', item_id: 'discarded_reasoning', output_index: 0, summary_index: 0, text: 'Thinking attempt 1...' }) +
+        sse({ type: 'response.reasoning_summary_part.done', item_id: 'discarded_reasoning', output_index: 0, summary_index: 0, part: { type: 'summary_text', text: 'Thinking attempt 1...' } }) +
+        sse({ type: 'response.output_item.done', output_index: 0, item: { type: 'reasoning', id: 'discarded_reasoning', summary: [{ type: 'summary_text', text: 'Thinking attempt 1...' }] } });
+      const recovered = reasoningPrefix('recovered') +
+        sse({ type: 'response.reasoning_summary_text.delta', item_id: 'recovered_reasoning', output_index: 0, summary_index: 0, delta: 'Thinking attempt 2' }) +
+        sse({ type: 'response.output_text.delta', delta: 'RECOVERED' }) +
+        sse({ type: 'response.completed', response: { id: 'recovered' } });
+      const { post } = await fixture(t, {
+        log: entry => logs.push(entry),
+        fetchImpl: async () => {
+          if (++calls > 1) return new Response(recovered, { headers: { 'content-type': 'text/event-stream' } });
+          if (mode === 'eof') return new Response(discardedReasoning, { headers: { 'content-type': 'text/event-stream' } });
+          let reads = 0;
+          return new Response(new ReadableStream({
+            pull(c) {
+              if (++reads === 1) c.enqueue(new TextEncoder().encode(discardedReasoning));
+              else c.error(Object.assign(new Error('PRIVATE_TRANSPORT'), { code: mode }));
+            },
+          }), { headers: { 'content-type': 'text/event-stream' } });
+        },
+      });
+      const text = await (await post({ ...payload, store: false })).text();
+      assert.equal(text, recovered);
+      assert.equal(calls, 2);
+      assert.equal(text.includes('discarded'), false);
+      const retry = logs.find(entry => entry.event === 'upstream_stream_retry');
+      assert.equal(retry.reason, mode === 'eof' ? 'upstream_stream_incomplete' : mode);
+      assert.equal(retry.output_committed, false);
+    });
+  }
+});
+
+test('continuous buffered reasoning summary deltas still emit keepalive events on schedule', async t => {
+  let ticks = 0;
+  const { post } = await fixture(t, {
+    heartbeatMs: 35,
+    fetchImpl: async () => new Response(new ReadableStream({
+      start(c) {
+        c.enqueue(new TextEncoder().encode(reasoningPrefix('slow')));
+        const interval = setInterval(() => {
+          if (++ticks <= 6) {
+            c.enqueue(new TextEncoder().encode(sse({
+              type: 'response.reasoning_summary_text.delta',
+              item_id: 'slow_reasoning', output_index: 0, summary_index: 0, delta: `step ${ticks} `,
+            })));
+          } else {
+            clearInterval(interval);
+            c.enqueue(new TextEncoder().encode(sse({ type: 'response.output_text.delta', delta: 'DONE' }) +
+              sse({ type: 'response.completed', response: { id: 'slow' } })));
+            c.close();
+          }
+        }, 15);
+        interval.unref();
+      },
+    }), { headers: { 'content-type': 'text/event-stream' } }),
+  });
+  const text = await (await post({ ...payload, store: false })).text();
+  assert.ok(text.includes('event: keepalive\ndata: {"type":"keepalive"}\n\n'), text);
+  assert.ok(text.includes('"delta":"DONE"'), text);
+});
+
+test('delivered text, tool-call events, unknown events, and large prefixes are never replayed', async t => {
   for (const event of [
     { type: 'response.output_text.delta', delta: 'visible output' },
-    { type: 'response.reasoning_summary_text.delta', delta: 'visible reasoning' },
     { type: 'response.output_item.added', item: { type: 'function_call', name: 'probe' } },
     { type: 'response.function_call_arguments.delta', delta: '{}' },
     { type: 'response.custom_tool_call_input.delta', delta: 'probe' },
@@ -916,6 +984,58 @@ test('upstream HTTP/HTTPS transport enforces connect timeout, retries pre-send T
     assert.equal(text, 'data: {"type":"response.completed"}\n\n');
     await new Promise(resolve => setTimeout(resolve, 50));
     assert.equal(sawClose, true);
+  });
+
+  await t.test('evicts idle pooled sockets while keeping active reused requests alive', async t => {
+    let requests = 0;
+    const upstreamServer = createHttpServer((req, res) => {
+      req.resume();
+      const index = ++requests;
+      const delayMs = index === 2 ? 120 : 0;
+      setTimeout(() => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ index }));
+      }, delayMs);
+    });
+    upstreamServer.listen(0, '127.0.0.1');
+    await once(upstreamServer, 'listening');
+    const agent = createUpstreamAgent(HttpAgent, { keepAlive: true, freeSocketTimeoutMs: 60 });
+    t.after(() => {
+      agent.destroy();
+      upstreamServer.closeAllConnections();
+      return new Promise(resolve => upstreamServer.close(resolve));
+    });
+    const pooledFetch = createUpstreamFetch({ httpAgent: agent, connectTimeoutMs: 1_000 });
+    const url = `http://127.0.0.1:${upstreamServer.address().port}/models`;
+    const r1 = await pooledFetch(url);
+    assert.equal((await new Response(r1.body).json()).index, 1);
+    assert.equal(Object.values(agent.freeSockets).flat().length, 1);
+    // Reused socket must clear the 60ms idle timer and survive a 120ms response.
+    const r2 = await pooledFetch(url);
+    assert.equal((await new Response(r2.body).json()).index, 2);
+    assert.equal(Object.values(agent.freeSockets).flat().length, 1);
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.equal(Object.values(agent.freeSockets).flat().length, 0);
+  });
+
+  await t.test('logs allowlisted socket, TLS, and HTTP/2 transport codes without replaying post-send errors', async t => {
+    for (const code of ['ECONNABORTED', 'ERR_SSL_UNEXPECTED_EOF_WHILE_READING', 'ERR_HTTP2_SESSION_ERROR', 'UND_ERR_CLOSED']) {
+      let calls = 0;
+      const logs = [];
+      const { post } = await fixture(t, {
+        log: entry => logs.push(entry),
+        fetchImpl: async () => {
+          calls++;
+          throw new TypeError('fetch failed', { cause: Object.assign(new Error('PRIVATE_DETAIL'), { code }) });
+        },
+      });
+      const r = await post();
+      assert.equal(r.status, 502);
+      await r.body.cancel();
+      assert.equal(calls, 1);
+      assert.equal(logs[0].reason, code);
+      assert.equal(logs[0].retrying, false);
+    }
   });
 });
 

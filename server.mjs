@@ -26,7 +26,8 @@ const connectionErrors = new Set([
   'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'UND_ERR_CONNECT_TIMEOUT',
 ]);
 const transientConnectErrors = new Set([
-  ...connectionErrors, 'ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'UND_ERR_SOCKET',
+  ...connectionErrors, 'ECONNRESET', 'ECONNABORTED', 'EPIPE', 'ETIMEDOUT',
+  'ENETDOWN', 'ENETRESET', 'EHOSTDOWN', 'UND_ERR_SOCKET',
 ]);
 const failedConnections = new WeakSet();
 channel('undici:client:connectError').subscribe(({ error }) => {
@@ -34,8 +35,12 @@ channel('undici:client:connectError').subscribe(({ error }) => {
   if (error && typeof error === 'object') failedConnections.add(error);
 });
 const transportErrors = new Set([
-  ...connectionErrors, 'ENOTFOUND', 'ECONNRESET', 'EPIPE', 'ETIMEDOUT',
+  ...connectionErrors, 'ENOTFOUND', 'ECONNRESET', 'ECONNABORTED', 'EPIPE', 'ETIMEDOUT',
+  'ENETDOWN', 'ENETRESET', 'EHOSTDOWN', 'EADDRNOTAVAIL',
+  'ERR_SOCKET_CLOSED', 'ERR_SSL_UNEXPECTED_EOF_WHILE_READING', 'ERR_STREAM_PREMATURE_CLOSE',
+  'ERR_HTTP2_SESSION_ERROR', 'ERR_HTTP2_GOAWAY_SESSION', 'ERR_HTTP2_STREAM_ERROR', 'ERR_HTTP2_STREAM_CANCEL',
   'UND_ERR_SOCKET', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_CLOSED', 'UND_ERR_DESTROYED', 'UND_ERR_ABORTED',
   'CERT_HAS_EXPIRED', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
   'ERR_TLS_CERT_ALTNAME_INVALID',
 ]);
@@ -75,6 +80,30 @@ class ProxyError extends Error {
     this.status = status;
     this.code = code;
   }
+}
+
+export function createUpstreamAgent(AgentClass, { freeSocketTimeoutMs = 15_000, ...options } = {}) {
+  const agent = new AgentClass(options);
+  if (freeSocketTimeoutMs > 0 && Number.isFinite(freeSocketTimeoutMs)) {
+    const originalKeepSocketAlive = agent.keepSocketAlive.bind(agent);
+    const originalReuseSocket = agent.reuseSocket.bind(agent);
+    const onFreeTimeout = function () { this.destroy(); };
+    agent.keepSocketAlive = socket => {
+      const kept = originalKeepSocketAlive(socket);
+      if (kept) {
+        socket.removeListener('timeout', onFreeTimeout);
+        socket.setTimeout(freeSocketTimeoutMs);
+        socket.once('timeout', onFreeTimeout);
+      }
+      return kept;
+    };
+    agent.reuseSocket = (socket, req) => {
+      socket.removeListener('timeout', onFreeTimeout);
+      socket.setTimeout(0);
+      originalReuseSocket(socket, req);
+    };
+  }
+  return agent;
 }
 
 export function createUpstreamFetch({ connectTimeoutMs = 10_000, httpsAgent, httpAgent } = {}) {
@@ -143,6 +172,7 @@ export function createUpstreamFetch({ connectTimeoutMs = 10_000, httpsAgent, htt
     if (signal) signal.addEventListener('abort', onAbort, { once: true });
     req.once('socket', socket => {
       socket.setTimeout(0);
+      if (typeof socket.setKeepAlive === 'function') socket.setKeepAlive(true, 15_000);
       if (!socket.connecting) {
         connected = true;
         return;
@@ -329,15 +359,23 @@ function upstreamError(status) {
 }
 
 const terminalEvents = new Set(['response.completed', 'response.failed', 'response.incomplete', 'error']);
+const reasoningSummaryEvents = new Set([
+  'response.reasoning_summary_part.added', 'response.reasoning_summary_part.done',
+  'response.reasoning_summary_text.delta', 'response.reasoning_summary_text.done',
+]);
 const streamEvents = new Set([
-  ...terminalEvents, 'response.created', 'response.in_progress',
+  ...terminalEvents, ...reasoningSummaryEvents, 'response.created', 'response.in_progress',
   'response.output_item.added', 'response.output_item.done',
   'response.content_part.added', 'response.content_part.done',
   'response.output_text.delta', 'response.output_text.done',
   'response.function_call_arguments.delta', 'response.function_call_arguments.done',
-  'response.reasoning_summary_part.added', 'response.reasoning_summary_part.done',
-  'response.reasoning_summary_text.delta', 'response.reasoning_summary_text.done',
   'response.custom_tool_call_input.done',
+]);
+const transientStreamErrors = new Set([
+  'upstream_stream_incomplete', 'ECONNRESET', 'ECONNABORTED', 'EPIPE', 'ETIMEDOUT',
+  'ERR_SOCKET_CLOSED', 'ERR_SSL_UNEXPECTED_EOF_WHILE_READING', 'ERR_STREAM_PREMATURE_CLOSE',
+  'ERR_HTTP2_SESSION_ERROR', 'ERR_HTTP2_GOAWAY_SESSION', 'ERR_HTTP2_STREAM_ERROR',
+  'UND_ERR_SOCKET', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_CLOSED', 'UND_ERR_DESTROYED',
 ]);
 const providerErrorCodes = new Set([
   'timeout', 'request_timeout', 'upstream_timeout', 'server_error', 'internal_error',
@@ -399,6 +437,7 @@ async function* responseEvents(body, { signal, heartbeatMs, state, deferPrefix =
     state.terminal_event = terminalEvents.has(event?.type) ? event.type : undefined;
     return {
       prefix: ['response.created', 'response.in_progress'].includes(event?.type) ||
+        reasoningSummaryEvents.has(event?.type) ||
         (['response.output_item.added', 'response.output_item.done'].includes(event?.type) &&
           event.item?.type === 'reasoning'),
     };
@@ -426,6 +465,10 @@ async function* responseEvents(body, { signal, heartbeatMs, state, deferPrefix =
   try {
     while (true) {
       if (!ended) {
+        if (!buffer && Date.now() - lastEventSentAt >= heartbeatMs) {
+          lastEventSentAt = Date.now();
+          yield keepaliveEvent;
+        }
         pendingRead ??= reader.read();
         const waitMs = buffer ? heartbeatMs : Math.max(0, heartbeatMs - (Date.now() - lastEventSentAt));
         const heartbeat = new AbortController();
@@ -507,8 +550,8 @@ export function createProxy({
       maxFreeSockets: 16,
       ...(process.env.NODE_USE_ENV_PROXY === '1' ? { proxyEnv: process.env } : {}),
     };
-    httpsAgent = new https.Agent(agentOptions);
-    httpAgent = new http.Agent(agentOptions);
+    httpsAgent = createUpstreamAgent(https.Agent, agentOptions);
+    httpAgent = createUpstreamAgent(http.Agent, agentOptions);
     fetchImpl = createUpstreamFetch({ httpsAgent, httpAgent });
   }
   const expected = Buffer.from(`Bearer ${localToken}`);
@@ -770,8 +813,7 @@ export function createProxy({
             const knownError = error instanceof ProxyError ? error
               : error?.isProxyError ? new ProxyError(error.status, error.code, error.message) : null;
             const reason = knownError ? knownError.code : transportFailure(error).reason;
-            const transient = reason === 'upstream_stream_incomplete' ||
-              ['ECONNRESET', 'EPIPE', 'UND_ERR_SOCKET', 'UND_ERR_BODY_TIMEOUT'].includes(reason);
+            const transient = transientStreamErrors.has(reason);
             if (!recoverable || streamState.output_committed || !transient ||
                 attempt >= 3 || controller.signal.aborted) throw knownError || error;
             log({

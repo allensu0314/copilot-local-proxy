@@ -486,6 +486,41 @@ test('handles incomplete finish_reason, truncated streams, early recovery, redac
     assert.equal(parseSse(text).at(-1).type, 'response.completed');
   }
 
+  // 2b. Mid-reasoning ECONNRESET on gemini-4-neon recovers cleanly without leaking discarded reasoning
+  {
+    let calls = 0;
+    const midReasoningChunk = chatSse({
+      id: 'discarded_rs', model: 'gemini-4-neon',
+      choices: [{ index: 0, delta: { role: 'assistant', reasoning_text: 'Thinking before reset...' } }],
+    });
+    const good = chatSse({
+      id: 'recovered_rs', model: 'gemini-4-neon',
+      choices: [{ index: 0, delta: { role: 'assistant', reasoning_text: 'Fresh thought' } }],
+    }) + chatSse({
+      id: 'recovered_rs', model: 'gemini-4-neon',
+      choices: [{ index: 0, delta: { content: 'RECOVERED' }, finish_reason: 'stop' }],
+    }) + 'data: [DONE]\n\n';
+    const { post } = await fixture(t, {
+      fetchImpl: async () => {
+        if (++calls > 1) return new Response(good, { headers: { 'content-type': 'text/event-stream' } });
+        let reads = 0;
+        return new Response(new ReadableStream({
+          pull(c) {
+            if (++reads === 1) c.enqueue(new TextEncoder().encode(midReasoningChunk));
+            else c.error(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }));
+          },
+        }), { headers: { 'content-type': 'text/event-stream' } });
+      },
+    });
+    const text = await (await post({ model: 'gemini-4-neon', input: 'hi', stream: true, store: false })).text();
+    assert.equal(calls, 2);
+    assert.equal(text.includes('discarded_rs'), false);
+    assert.equal(text.includes('Thinking before reset'), false);
+    const events = parseSse(text);
+    assert.equal(events.at(-1).type, 'response.completed');
+    assert.equal(events.at(-1).response.output[1].content[0].text, 'RECOVERED');
+  }
+
   // 3. [DONE] without finish_reason never synthesizes response.completed
   {
     const truncated = chatSse({ id: 'trunc', model: 'gemini-4-neon', choices: [{ index: 0, delta: { content: 'partial' } }] }) + 'data: [DONE]\n\n';
