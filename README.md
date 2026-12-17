@@ -269,7 +269,7 @@ Dispatched `keepalive` events continue during initial reasoning.
 Any assistant text delta, tool-call event, unknown event, or prefix-buffer
 overflow commits the attempt and permanently disables stream retries.
 Stored/stateful/background requests, hosted tools, native terminal failures,
-HTTP errors, and provider error envelopes are never regenerated.
+HTTP errors, and provider error envelopes do not trigger stream recovery.
 Retries share the original ten-minute deadline, use backoff, and stop on client
 cancellation. Failed accepted attempts can still consume Copilot usage even
 when their prefix is discarded. Partial output is never replayed, and a
@@ -285,9 +285,15 @@ Transient resets/timeouts reported by Node's
 connection establishment failed before dispatching HTTP headers. The original
 error object is tracked in a weak set, without retaining diagnostic payloads,
 URLs, or headers. Certificate and unknown errors are not retried.
-Pre-header connection resets without that evidence, ambiguous timeouts, HTTP
-errors, and committed streams are not replayed: Copilot may have already
+Pre-header connection resets without that evidence, ambiguous timeouts,
+and committed streams are not replayed: Copilot may have already
 accepted those requests. Rate limits are never automatically retried.
+When switching models or forking a chat, a native model may reject another
+provider's encrypted reasoning. Only after an explicit HTTP 400 encrypted-content
+verification failure, the proxy retries a stateless `POST /v1/responses` once
+without encrypted reasoning items. Messages, tool calls, tool outputs and
+compaction items are preserved. The `encrypted_reasoning_retry` log entry
+records only the request ID and number of removed items.
 Tool continuations are identified as agent requests, not new user prompts.
 Upstream error bodies are not echoed or logged.
 

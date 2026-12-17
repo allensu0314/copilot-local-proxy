@@ -116,6 +116,65 @@ test('rejects invalid and oversized requests before contacting Copilot', async t
   assert.equal(calls, 0);
 });
 
+const encryptedRejection = JSON.stringify({ error: {
+  code: 'invalid_request_body',
+  message: 'The encrypted content PRIVATE...DATA could not be verified. Reason: Encrypted content could not be decrypted or parsed.',
+} });
+
+test('a native fork retries an encrypted-content rejection without losing messages or tool history', async t => {
+  const calls = [];
+  const logs = [];
+  const done = 'data: {"type":"response.completed"}\n\n';
+  const { post } = await fixture(t, {
+    log: entry => logs.push(entry),
+    fetchImpl: async (_, init) => {
+      calls.push(JSON.parse(init.body));
+      if (calls.length === 1) return new Response(encryptedRejection, { status: 400 });
+      return new Response(done, { headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  const opaque = { type: 'reasoning', summary: [], encrypted_content: 'PRIVATE_SIGNATURE' };
+  const history = [
+    { type: 'compaction', encrypted_content: 'PRIVATE_COMPACTION' },
+    { role: 'user', content: 'Check' },
+    { type: 'reasoning', summary: [{ type: 'summary_text', text: 'Checking' }] },
+    { type: 'function_call', name: 'probe', call_id: 'test', arguments: '{}' },
+    { type: 'function_call_output', call_id: 'test', output: 'result' },
+  ];
+  const body = { ...payload, store: false, input: [opaque, ...history, opaque] };
+  const response = await post(body);
+  assert.equal(await response.text(), done);
+  assert.deepEqual(calls, [body, { ...body, input: history }]);
+  assert.ok(logs.some(entry => entry.event === 'encrypted_reasoning_retry' && entry.removed === 2));
+  assert.doesNotMatch(JSON.stringify(logs), /PRIVATE/);
+});
+
+test('encrypted reasoning recovery is bounded and requires a specific, stateless native rejection', async t => {
+  const opaque = { type: 'reasoning', encrypted_content: 'PRIVATE_SIGNATURE' };
+  const body = { ...payload, store: false, input: [opaque, { role: 'user', content: 'Check' }] };
+  let rejection = encryptedRejection;
+  let calls = 0;
+  const { base, post } = await fixture(t, { fetchImpl: async () => {
+    calls++;
+    return new Response(rejection, { status: 400 });
+  } });
+  const response = await post(body);
+  assert.equal(response.status, 400);
+  assert.doesNotMatch(await response.text(), /PRIVATE/);
+  assert.equal(calls, 2);
+  for (const extra of [{ store: true }, { previous_response_id: 'id' }, { input: [opaque] }, { input: 'Check' }]) {
+    assert.equal((await post({ ...body, ...extra })).status, 400);
+  }
+  await fetch(`${base}/v1/responses/compact`, { method: 'POST', headers, body: JSON.stringify(body) });
+  assert.equal(calls, 7);
+  for (rejection of ['not json', ' '.repeat(8192) + encryptedRejection,
+    JSON.stringify({ error: { code: 'invalid_request_body', message: 'Invalid tool schema' } })]) {
+    const before = calls;
+    assert.equal((await post(body)).status, 400);
+    assert.equal(calls, before + 1);
+  }
+});
+
 test('a pre-stream 401 is retried once only when refreshed credentials change', async t => {
   const used = [];
   const refreshes = [];

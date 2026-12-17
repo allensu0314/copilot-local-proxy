@@ -391,11 +391,39 @@ function isClientSideTool(tool) {
     tool.tools.every(nested => nested && ['function', 'custom'].includes(nested.type));
 }
 
-function canRetryStream(body) {
+function isStateless(body) {
   return body.store === false && body.previous_response_id === undefined &&
-    body.conversation === undefined && (body.background === undefined || body.background === false) &&
+    body.conversation === undefined && (body.background === undefined || body.background === false);
+}
+
+function canRetryStream(body) {
+  return isStateless(body) &&
     (body.tools === undefined || (Array.isArray(body.tools) &&
       body.tools.every(isClientSideTool)));
+}
+
+function isEncryptedReasoning(item) {
+  return item?.type === 'reasoning' && typeof item.encrypted_content === 'string' && item.encrypted_content.length > 0;
+}
+
+async function rejectedEncryptedContent(stream) {
+  if (!stream) return false;
+  const chunks = [];
+  let size = 0;
+  try {
+    for await (const chunk of stream) {
+      size += chunk.byteLength;
+      if (size > 8192) return false;
+      chunks.push(chunk);
+    }
+    const error = JSON.parse(Buffer.concat(chunks).toString('utf8'))?.error;
+    return error?.code === 'invalid_encrypted_content' ||
+      (error?.code === 'invalid_request_body' && typeof error.message === 'string' &&
+        /^The encrypted content .* could not be verified\./i.test(error.message));
+  } catch {
+    // An unreadable rejection must keep its original HTTP error, never trigger a retry.
+    return false;
+  }
 }
 
 // SSE comments (: keepalive) are discarded by Codex's eventsource-stream without
@@ -740,8 +768,20 @@ export function createProxy({
             result = await send();
           }
         }
+        // Forks can carry opaque reasoning from a different provider. Only retry a
+        // confirmed pre-generation rejection, never an accepted stream.
+        if (result.status === 400 && !res.headersSent && upstreamPath === '/responses' &&
+            isStateless(body) && Array.isArray(body.input) && body.input.some(isEncryptedReasoning) &&
+            await rejectedEncryptedContent(result.body)) {
+          const input = body.input.filter(item => !isEncryptedReasoning(item));
+          if (input.length) {
+            upstreamBody = Buffer.from(JSON.stringify({ ...body, input }));
+            log({ event: 'encrypted_reasoning_retry', request_id: requestId, removed: body.input.length - input.length });
+            result = await send();
+          }
+        }
         if (!result.ok) {
-          await result.body?.cancel();
+          if (result.body && !Readable.isDisturbed(result.body)) await result.body.cancel();
           const retryAfter = result.headers.get('retry-after');
           if (!res.headersSent && retryAfter && /^\d{1,8}$/.test(retryAfter)) res.setHeader('retry-after', retryAfter);
           throw new ProxyError(result.status, `copilot_http_${result.status}`, upstreamError(result.status));
