@@ -190,7 +190,88 @@ test('a pre-stream 401 is retried once only when refreshed credentials change', 
   assert.deepEqual(refreshes, [false, true]);
 });
 
-test('unchanged unauthorized credentials, HTTP errors, and ambiguous network failures are not retried or echoed', async t => {
+test('an upstream 408 retries the same stateless turn on a different socket before streaming', async t => {
+  const attempts = [];
+  const logs = [];
+  const completed = 'data: {"type":"response.completed"}\n\n';
+  const peer = createHttpServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    attempts.push({ socket: req.socket, id: req.headers['x-request-id'], body: Buffer.concat(chunks) });
+    if (attempts.length === 1) {
+      res.writeHead(408, { 'content-length': '0', connection: 'keep-alive' });
+      res.end();
+    } else {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(completed);
+    }
+  });
+  peer.listen(0, '127.0.0.1');
+  await once(peer, 'listening');
+  const agent = createUpstreamAgent(HttpAgent, { keepAlive: true });
+  t.after(() => {
+    agent.destroy();
+    peer.closeAllConnections();
+    return new Promise(resolve => peer.close(resolve));
+  });
+  const transport = createUpstreamFetch({ httpAgent: agent });
+  const { post } = await fixture(t, {
+    log: entry => logs.push(entry),
+    fetchImpl: (_, init) => transport(`http://127.0.0.1:${peer.address().port}/responses`, init),
+  });
+  const body = { ...payload, store: false, tools: [{ type: 'custom', name: 'probe' }] };
+  const r = await post(body);
+  assert.equal(r.status, 200);
+  assert.equal(await r.text(), completed);
+  assert.equal(attempts.length, 2);
+  assert.notEqual(attempts[0].socket, attempts[1].socket);
+  for (const attempt of attempts) {
+    assert.equal(attempt.id, r.headers.get('x-request-id'));
+    assert.deepEqual(attempt.body, Buffer.from(JSON.stringify(body)));
+  }
+  assert.equal(logs.find(e => e.event === 'upstream_408_retry').request_id, attempts[0].id);
+});
+
+test('a second 408 is redacted and returned without another retry', async t => {
+  let calls = 0;
+  const logs = [];
+  const { post } = await fixture(t, {
+    log: entry => logs.push(entry),
+    fetchImpl: async () => new Response('PRIVATE_DETAIL', {
+      status: 408, headers: { 'retry-after': ++calls === 1 ? '1' : '7' },
+    }),
+  });
+  const r = await post({ ...payload, store: false });
+  assert.equal(calls, 2);
+  assert.equal(r.status, 408);
+  assert.equal(r.headers.get('retry-after'), '7');
+  const data = await r.json();
+  assert.equal(data.error.code, 'copilot_http_408');
+  assert.equal(logs[0].retry_delay_ms, 1000);
+  assert.doesNotMatch(JSON.stringify({ logs, data }), /PRIVATE_DETAIL/);
+});
+
+test('408 recovery excludes unsafe requests, compaction and delays outside the deadline', async t => {
+  let calls = 0;
+  let retryAfter;
+  const { base, post } = await fixture(t, {
+    fetchImpl: async () => {
+      calls++;
+      return new Response(null, { status: 408, headers: retryAfter ? { 'retry-after': retryAfter } : {} });
+    },
+  });
+  const body = { ...payload, store: false };
+  for (const extra of [{ store: true }, { previous_response_id: 'prev' }, { tools: [{ type: 'web_search' }] }]) {
+    assert.equal((await post({ ...body, ...extra })).status, 408);
+  }
+  const compact = await fetch(`${base}/v1/responses/compact`, { method: 'POST', headers, body: JSON.stringify(body) });
+  assert.equal(compact.status, 408);
+  retryAfter = '900';
+  assert.equal((await post(body)).status, 408);
+  assert.equal(calls, 5);
+});
+
+test('unchanged unauthorized credentials, other HTTP errors, and ambiguous network failures are not retried or echoed', async t => {
   for (const status of [401, 403, 429, 500, 'network']) {
     await t.test(String(status), async t => {
       let calls = 0;
@@ -808,26 +889,27 @@ test('stored, stateful, background, and hosted-tool requests are not regenerated
   }
 });
 
-test('early recovery never retries native terminal failures or rate limits on a replacement request', async t => {
-  for (const type of ['response.failed', 'response.incomplete', 'error', 'retry_429']) {
+test('early recovery never retries native terminal failures or HTTP errors on a replacement request', async t => {
+  for (const type of ['response.failed', 'response.incomplete', 'error', 'retry_429', 'retry_408']) {
     await t.test(type, async t => {
       let calls = 0;
+      const status = type.startsWith('retry_') ? Number(type.slice(6)) : undefined;
       const { post } = await fixture(t, {
         fetchImpl: async () => {
           calls++;
-          if (type === 'retry_429') {
+          if (status) {
             return calls === 1 ?
               new Response(reasoningPrefix('discarded'), { headers: { 'content-type': 'text/event-stream' } }) :
-              new Response('PRIVATE_RATE_LIMIT', { status: 429, headers: { 'retry-after': '7' } });
+              new Response('PRIVATE_DETAIL', { status });
           }
           return new Response(sse({ type, response: { error: { code: 'synthetic_failure' } } }),
             { headers: { 'content-type': 'text/event-stream' } });
         },
       });
       const text = await (await post({ ...payload, store: false })).text();
-      assert.equal(calls, type === 'retry_429' ? 2 : 1);
+      assert.equal(calls, status ? 2 : 1);
       assert.equal(text.includes('PRIVATE_'), false);
-      if (type === 'retry_429') assert.match(text, /"code":"copilot_http_429"/);
+      if (status) assert.ok(text.includes(`"code":"copilot_http_${status}"`));
     });
   }
 });

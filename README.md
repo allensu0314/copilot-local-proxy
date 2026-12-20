@@ -288,6 +288,16 @@ URLs, or headers. Certificate and unknown errors are not retried.
 Pre-header connection resets without that evidence, ambiguous timeouts,
 and committed streams are not replayed: Copilot may have already
 accepted those requests. Rate limits are never automatically retried.
+
+An explicit **HTTP 408 from Copilot** before response headers reach Codex is
+different from a local network timeout. For stateless `POST /v1/responses`
+requests with only client-side tools or no tools, the proxy retires the timed-out
+connection and retries once with the same payload and request ID. It waits at
+least 250 ms and honors numeric `Retry-After` values. It skips the retry if the
+delay is invalid or would exhaust the original deadline. Look for
+`upstream_408_retry` in the log. A second 408 is returned to Codex. The local
+30-second upload timeout is unchanged.
+
 When switching models or forking a chat, a native model may reject another
 provider's encrypted reasoning. Only after an explicit HTTP 400 encrypted-content
 verification failure, the proxy retries a stateless `POST /v1/responses` once

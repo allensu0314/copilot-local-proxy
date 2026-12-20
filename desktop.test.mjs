@@ -59,6 +59,7 @@ test('installed Codex recovers connection and early stream failures and surfaces
         assert.equal(request.store, false);
         calls++;
         const upstreamBody = upstreamBodies[Math.min(responseIndex++, upstreamBodies.length - 1)];
+        if (upstreamBody instanceof Response) return upstreamBody;
         if (upstreamBody?.errorCode) throw new TypeError('PRIVATE_TRANSPORT_DETAIL', {
           cause: Object.assign(new Error('PRIVATE_ADDRESS'), { code: upstreamBody.errorCode }),
         });
@@ -89,6 +90,7 @@ test('installed Codex recovers connection and early stream failures and surfaces
         { bodies: [...Array.from({ length: 4 }, () => ({ errorCode: 'UND_ERR_CONNECT_TIMEOUT' })), recovered],
           expectedCalls: 5 },
         { bodies: [{ errorCode: 'UND_ERR_CONNECT_TIMEOUT' }], code: 'UND_ERR_CONNECT_TIMEOUT', expectedCalls: 6 },
+        { bodies: [new Response('PRIVATE_PROVIDER_DETAIL', { status: 408 }), recovered], expectedCalls: 2 },
         { bodies: [earlyEof, recovered], expectedCalls: 2 },
         { bodies: [earlyEof], code: 'upstream_stream_incomplete', expectedCalls: 3 },
         { bodies: ['event: error\ndata: {"type":"error","code":"request_timeout","message":"PRIVATE_PROVIDER_DETAIL"}\n\n'],

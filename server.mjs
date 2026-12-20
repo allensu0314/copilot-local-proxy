@@ -200,6 +200,8 @@ export function createUpstreamFetch({ connectTimeoutMs = 10_000, httpsAgent, htt
     req.once('response', res => {
       connected = true;
       clearConnectTimer();
+      // A 408 means this connection timed out receiving the request. Don't pool it.
+      if (res.statusCode === 408) req.shouldKeepAlive = false;
       if (init.redirect === 'error' && [301, 302, 303, 307, 308].includes(res.statusCode)) {
         res.resume();
         req.destroy();
@@ -352,6 +354,7 @@ function initiator(body) {
 function upstreamError(status) {
   if (status === 401) return 'GitHub authentication was rejected. Renew the stored gh login, then retry.';
   if (status === 403) return 'Copilot denied this request. Check your license, model entitlement, and organization policy.';
+  if (status === 408) return 'Copilot timed out before returning a response (HTTP 408). Retry the turn.';
   if (status === 429) return 'Copilot rate or usage limit reached. Honor Retry-After or check your allowance.';
   if (status === 400 || status === 422) return 'Copilot rejected the request. Check the model and native Responses request schema.';
   if (status === 404) return 'The requested model or native Copilot endpoint is unavailable.';
@@ -396,7 +399,7 @@ function isStateless(body) {
     body.conversation === undefined && (body.background === undefined || body.background === false);
 }
 
-function canRetryStream(body) {
+function canRetryRequest(body) {
   return isStateless(body) &&
     (body.tools === undefined || (Array.isArray(body.tools) &&
       body.tools.every(isClientSideTool)));
@@ -723,7 +726,7 @@ export function createProxy({
         redirect: 'error',
         signal: controller.signal,
       });
-      const send = async () => {
+      const sendWithConnectionRetries = async () => {
         for (let attempt = 1; ; attempt++) {
           controller.signal.throwIfAborted();
           try {
@@ -757,7 +760,26 @@ export function createProxy({
           }
         }
       };
-      if (controller.signal.aborted) throw new Error('Request aborted');
+      const recoverable = req.url === '/v1/responses' && canRetryRequest(body);
+      let retriedTimeout = false;
+      const send = async () => {
+        const result = await sendWithConnectionRetries();
+        if (result.status !== 408 || !recoverable || res.headersSent || retriedTimeout) return result;
+        const retryAfter = result.headers.get('retry-after');
+        if (retryAfter !== null && !/^\d{1,8}$/.test(retryAfter)) return result;
+        const retryDelayMs = Math.max(250, Number(retryAfter) * 1000);
+        const elapsed = Date.now() - started;
+        if (elapsed + retryDelayMs >= timeoutMs) return result;
+
+        retriedTimeout = true;
+        await result.body?.cancel();
+        log({
+          event: 'upstream_408_retry', request_id: requestId,
+          retry_delay_ms: retryDelayMs, duration_ms: elapsed,
+        });
+        await delay(retryDelayMs, undefined, { signal: controller.signal });
+        return sendWithConnectionRetries();
+      };
       const fetchResult = async () => {
         let result = await send();
         if (result.status === 401) {
@@ -831,7 +853,6 @@ export function createProxy({
       streaming = isResponses && body.stream === true && upstreamContentType === 'text/event-stream';
       if (streaming) {
         res.flushHeaders();
-        const recoverable = req.url === '/v1/responses' && canRetryStream(body);
         // Keep the response writable on upstream failure so Codex receives an
         // explicit SSE error instead of an unexplained socket close.
         for (let attempt = 1; ; attempt++) {
