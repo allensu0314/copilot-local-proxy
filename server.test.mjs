@@ -121,6 +121,68 @@ const encryptedRejection = JSON.stringify({ error: {
   message: 'The encrypted content PRIVATE...DATA could not be verified. Reason: Encrypted content could not be decrypted or parsed.',
 } });
 
+test('upstream 413 becomes a Codex context overflow without replaying or dropping history', async t => {
+  for (const [model, path, upstreamPath] of [
+    ['test-model', '/v1/responses', '/responses'],
+    ['test-model', '/v1/responses/compact', '/responses/compact'],
+    ['gemini-4-neon', '/v1/responses', '/chat/completions'],
+  ]) {
+    await t.test(`${model} ${path}`, async t => {
+      const calls = [];
+      const logs = [];
+      let cancelled = false;
+      const { base } = await fixture(t, {
+        log: entry => logs.push(entry),
+        fetchImpl: async (url, init) => {
+          calls.push({ url, body: Buffer.from(init.body) });
+          return new Response(new ReadableStream({
+            start(controller) { controller.enqueue(new TextEncoder().encode('PRIVATE_PROVIDER_DETAIL')); },
+            cancel() { cancelled = true; },
+          }), { status: 413 });
+        },
+      });
+      const body = {
+        ...payload, model, store: false,
+        input: [
+          { role: 'user', content: 'PRIVATE_PROMPT' },
+          { type: 'function_call', name: 'probe', call_id: 'test', arguments: '{}' },
+          { type: 'function_call_output', call_id: 'test', output: 'PRIVATE_TOOL_OUTPUT' },
+        ],
+      };
+      const response = await fetch(base + path, { method: 'POST', headers, body: JSON.stringify(body) });
+      assert.equal(response.status, 400);
+      const data = await response.json();
+      assert.equal(data.error.code, 'context_length_exceeded');
+      assert.match(data.error.message, /Compact the conversation/);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].url, 'https://api.githubcopilot.com' + upstreamPath);
+      if (model === 'test-model') assert.deepEqual(JSON.parse(calls[0].body), body);
+      assert.equal(cancelled, true);
+      const entry = logs.find(entry => entry.event === 'upstream_request_too_large');
+      assert.equal(entry.request_id, response.headers.get('x-request-id'));
+      assert.equal(entry.upstream_status, 413);
+      assert.equal(entry.request_bytes, calls[0].body.byteLength);
+      assert.doesNotMatch(JSON.stringify({ logs, data }), /PRIVATE/);
+    });
+  }
+});
+
+test('local upload limits and non-inference upstream 413 errors retain their status', async t => {
+  let calls = 0;
+  const { base, post } = await fixture(t, {
+    maxBodyBytes: 150,
+    fetchImpl: async () => { calls++; return new Response('PRIVATE_DETAIL', { status: 413 }); },
+  });
+  const upload = await post({ ...payload, input: 'x'.repeat(151) });
+  assert.equal(upload.status, 413);
+  assert.equal((await upload.json()).error.code, 'request_too_large');
+  assert.equal(calls, 0);
+  const models = await fetch(`${base}/v1/models`, { headers });
+  assert.equal(models.status, 413);
+  assert.equal((await models.json()).error.code, 'copilot_http_413');
+  assert.equal(calls, 1);
+});
+
 test('a native fork retries an encrypted-content rejection without losing messages or tool history', async t => {
   const calls = [];
   const logs = [];

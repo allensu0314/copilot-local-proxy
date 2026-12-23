@@ -804,6 +804,16 @@ export function createProxy({
         }
         if (!result.ok) {
           if (result.body && !Readable.isDisturbed(result.body)) await result.body.cancel();
+          if (result.status === 413 && isResponses) {
+            log({
+              event: 'upstream_request_too_large', request_id: requestId,
+              upstream_status: 413, request_bytes: upstreamBody.byteLength,
+            });
+            // Codex recognizes context overflow only on HTTP 400, not HTTP 413.
+            throw new ProxyError(400, 'context_length_exceeded',
+              'Copilot rejected the request because it is too large (HTTP 413). ' +
+              'Compact the conversation and retry; if it still fails, reduce large attachments or tool output.');
+          }
           const retryAfter = result.headers.get('retry-after');
           if (!res.headersSent && retryAfter && /^\d{1,8}$/.test(retryAfter)) res.setHeader('retry-after', retryAfter);
           throw new ProxyError(result.status, `copilot_http_${result.status}`, upstreamError(result.status));

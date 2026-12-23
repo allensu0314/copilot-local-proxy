@@ -298,6 +298,16 @@ delay is invalid or would exhaust the original deadline. Look for
 `upstream_408_retry` in the log. A second 408 is returned to Codex. The local
 30-second upload timeout is unchanged.
 
+An upstream **HTTP 413** on inference or compaction is returned as HTTP 400 with
+`context_length_exceeded`, the error contract Codex recognizes as a full context.
+This lets Codex account for the overflow and use its compaction flow rather than
+treating it as an unexpected transport status. Retry the turn or use `/compact`;
+if the request is still too large, reduce large attachments or tool output.
+The proxy does not replay the oversized request or silently delete history.
+`upstream_request_too_large` records the request ID, upstream status, and byte
+count only. The local 128 MiB upload cap still returns `request_too_large` with
+HTTP 413; model-list errors are not reclassified.
+
 When switching models or forking a chat, a native model may reject another
 provider's encrypted reasoning. Only after an explicit HTTP 400 encrypted-content
 verification failure, the proxy retries a stateless `POST /v1/responses` once

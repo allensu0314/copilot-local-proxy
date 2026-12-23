@@ -36,7 +36,7 @@ test('Windows task launcher runs the supervisor without a visible console and pr
     } finally { await rm(root, { recursive: true, maxRetries: 5, retryDelay: 100 }); }
   });
 
-test('installed Codex recovers connection and early stream failures and surfaces exhausted recovery',
+test('installed Codex recovers transient failures and recognizes oversized context',
   { skip: process.platform !== 'win32' }, async t => {
     const powershell = join(process.env.ProgramFiles, 'PowerShell', '7', 'pwsh.exe');
     const { stdout } = await execute(powershell, ['-NoProfile', '-NonInteractive', '-Command',
@@ -86,11 +86,13 @@ test('installed Codex recovers connection and early stream failures and surfaces
         event({ type: 'response.output_text.delta', item_id: item.id, output_index: 0, content_index: 0, delta: 'RECOVERED' }) +
         event({ type: 'response.output_item.done', item, output_index: 0 }) +
         event({ type: 'response.completed', response: { id: 'resp_recovered' } });
-      for (const { bodies, code, expectedCalls } of [
+      for (const { bodies, code, expectedCalls, contextOverflow } of [
         { bodies: [...Array.from({ length: 4 }, () => ({ errorCode: 'UND_ERR_CONNECT_TIMEOUT' })), recovered],
           expectedCalls: 5 },
         { bodies: [{ errorCode: 'UND_ERR_CONNECT_TIMEOUT' }], code: 'UND_ERR_CONNECT_TIMEOUT', expectedCalls: 6 },
         { bodies: [new Response('PRIVATE_PROVIDER_DETAIL', { status: 408 }), recovered], expectedCalls: 2 },
+        { bodies: [new Response('PRIVATE_PROVIDER_DETAIL', { status: 413 })],
+          code: 'context window', expectedCalls: 1, contextOverflow: true },
         { bodies: [earlyEof, recovered], expectedCalls: 2 },
         { bodies: [earlyEof], code: 'upstream_stream_incomplete', expectedCalls: 3 },
         { bodies: ['event: error\ndata: {"type":"error","code":"request_timeout","message":"PRIVATE_PROVIDER_DETAIL"}\n\n'],
@@ -111,7 +113,8 @@ test('installed Codex recovers connection and early stream failures and surfaces
             const output = error.stdout + error.stderr;
             assert.equal(error.code, 1, output);
             assert.ok(output.includes(code), output);
-            assert.match(output, /request id: [a-f0-9-]{36}/i);
+            if (!contextOverflow) assert.match(output, /request id: [a-f0-9-]{36}/i);
+            else assert.doesNotMatch(output, /unexpected status 413/i);
             assert.equal(output.includes('stream closed before response.completed'), false);
             assert.equal(output.includes('PRIVATE_'), false);
             return true;
