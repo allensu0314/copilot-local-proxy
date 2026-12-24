@@ -13,14 +13,18 @@ import sys
 import tempfile
 import threading
 import time
+from typing import NamedTuple
 import uuid
 import zlib
 
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 MODEL = "gpt-6.3-astra"
 TIMEOUT = 210
 MAX_PNG = 12 * 1024 * 1024
+INLINE_PREVIEW_MAX_BYTES = 160 * 1024
+INLINE_PREVIEW_MAX_EDGE = 768
+INLINE_MODES = ("preview", "full", "none")
 SCRIPT = Path(__file__).resolve()
 SYSTEM = Path(os.environ["SystemRoot"]) / "System32"
 DECODER = SYSTEM / r"WindowsPowerShell\v1.0\powershell.exe"
@@ -329,16 +333,184 @@ def collect(home, run, outcome, info):
     return saved_image(home, run.name) or inline_image(ends[0].get("result", {}), events)
 
 
-def response(info, image=None):
+class PreviewOptions(NamedTuple):
+    mode: str = "preview"
+    max_bytes: int = INLINE_PREVIEW_MAX_BYTES
+    max_edge: int = INLINE_PREVIEW_MAX_EDGE
+
+
+PREVIEW_ENCODER_SCRIPT = r"""& {
+param([int]$MaxEdge, [int]$MaxBytes)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
+$in = [IO.MemoryStream]::new()
+[Console]::OpenStandardInput().CopyTo($in)
+$in.Position = 0
+$src = [Drawing.Image]::FromStream($in, $false, $true)
+try {
+    $codec = [Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() |
+        Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
+    if (-not $codec) { throw 'No JPEG codec' }
+    $w = $src.Width; $h = $src.Height
+    $long = [Math]::Max($w, $h)
+    $base = [Math]::Min($long, $MaxEdge)
+    $floor = [Math]::Min($base, 64)
+    $edges = New-Object System.Collections.Generic.List[int]
+    foreach ($factor in @(1.0, 0.75, 0.5, 0.35)) {
+        $e = [Math]::Max($floor, [int][Math]::Round($base * $factor))
+        if (-not $edges.Contains($e)) { $edges.Add($e) }
+    }
+    $best = $null
+    foreach ($edge in $edges) {
+        $tw = $w; $th = $h
+        if ($long -gt $edge) {
+            $scale = $edge / [double]$long
+            $tw = [Math]::Max(1, [int][Math]::Round($w * $scale))
+            $th = [Math]::Max(1, [int][Math]::Round($h * $scale))
+        }
+        $bmp = [Drawing.Bitmap]::new($tw, $th, [Drawing.Imaging.PixelFormat]::Format24bppRgb)
+        try {
+            $g = [Drawing.Graphics]::FromImage($bmp)
+            $attrs = [Drawing.Imaging.ImageAttributes]::new()
+            try {
+                $attrs.SetWrapMode([Drawing.Drawing2D.WrapMode]::TileFlipXY)
+                $g.Clear([Drawing.Color]::White)
+                $g.CompositingQuality = [Drawing.Drawing2D.CompositingQuality]::HighQuality
+                $g.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+                $g.SmoothingMode = [Drawing.Drawing2D.SmoothingMode]::HighQuality
+                $g.PixelOffsetMode = [Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+                $dest = [Drawing.Rectangle]::new(0, 0, $tw, $th)
+                $g.DrawImage($src, $dest, 0, 0, $w, $h, [Drawing.GraphicsUnit]::Pixel, $attrs)
+            } finally {
+                $attrs.Dispose()
+                $g.Dispose()
+            }
+            foreach ($q in @(76L, 68L, 60L, 52L, 44L, 36L, 28L)) {
+                $ep = [Drawing.Imaging.EncoderParameters]::new(1)
+                $ep.Param[0] = [Drawing.Imaging.EncoderParameter]::new(
+                    [Drawing.Imaging.Encoder]::Quality, [long]$q)
+                $ms = [IO.MemoryStream]::new()
+                try {
+                    $bmp.Save($ms, $codec, $ep)
+                    if ($ms.Length -gt 0 -and $ms.Length -le $MaxBytes) {
+                        $best = $ms.ToArray()
+                        break
+                    }
+                } finally { $ms.Dispose(); $ep.Dispose() }
+            }
+        } finally { $bmp.Dispose() }
+        if ($null -ne $best) { break }
+    }
+    if ($null -eq $best) { exit 2 }
+    $out = [Console]::OpenStandardOutput()
+    $out.Write($best, 0, $best.Length)
+    $out.Flush()
+} finally {
+    $src.Dispose()
+    $in.Dispose()
+}
+}"""
+
+
+def _truthy(value):
+    return isinstance(value, str) and value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _parse_positive_int(raw, default, *, maximum):
+    if raw is None:
+        return default
+    try:
+        value = int(str(raw).strip())
+    except ValueError:
+        return default
+    if value <= 0:
+        return default
+    return min(value, maximum)
+
+
+def resolve_preview_options(parsed=None, environ=None):
+    env = os.environ if environ is None else environ
+    if parsed is not None and getattr(parsed, "full_inline", False):
+        mode = "full"
+    elif parsed is not None and getattr(parsed, "inline_mode", None) is not None:
+        mode = parsed.inline_mode
+    elif _truthy(env.get("COPILOT_IMAGE_FULL_INLINE")):
+        mode = "full"
+    else:
+        raw_mode = env.get("COPILOT_IMAGE_INLINE_MODE", "").strip().lower()
+        mode = raw_mode if raw_mode in INLINE_MODES else "preview"
+    max_bytes = (parsed.preview_max_bytes if parsed is not None and parsed.preview_max_bytes is not None
+                 else _parse_positive_int(env.get("COPILOT_IMAGE_PREVIEW_MAX_BYTES"),
+                                          INLINE_PREVIEW_MAX_BYTES, maximum=MAX_PNG))
+    max_edge = (parsed.preview_max_edge if parsed is not None and parsed.preview_max_edge is not None
+                else _parse_positive_int(env.get("COPILOT_IMAGE_PREVIEW_MAX_EDGE"),
+                                         INLINE_PREVIEW_MAX_EDGE, maximum=4096))
+    return PreviewOptions(mode=mode, max_bytes=max_bytes, max_edge=max_edge)
+
+
+def encode_jpeg_preview(data, max_bytes, max_edge):
+    """Encode a bounded JPEG preview using built-in Windows System.Drawing without touching disk."""
+    try:
+        result = subprocess.run(
+            [DECODER, "-NoProfile", "-NonInteractive", "-Command", PREVIEW_ENCODER_SCRIPT,
+             str(int(max_edge)), str(int(max_bytes))],
+            input=data, capture_output=True, timeout=20, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None, "preview_generation_failed"
+    if result.returncode == 2:
+        return None, "preview_exceeds_budget"
+    if result.returncode != 0:
+        return None, "preview_generation_failed"
+    preview = result.stdout
+    if not (0 < len(preview) <= max_bytes and preview.startswith(b"\xff\xd8\xff") and preview.endswith(b"\xff\xd9")):
+        return None, "preview_generation_failed"
+    return preview, None
+
+
+def make_inline_preview(run, raw_png, info, options):
+    """Build a bounded inline preview while leaving the lossless original PNG untouched on disk."""
+    info["originalBytes"] = len(raw_png)
+    info["inlinePreviewMode"] = options.mode
+    if options.mode == "none":
+        info["inlinePreviewOmitted"] = True
+        info["inlinePreviewReason"] = "inline_preview_disabled"
+        return None, None
+    if options.mode == "full" or len(raw_png) <= options.max_bytes:
+        info["inlinePreviewBytes"] = len(raw_png)
+        info["inlinePreviewMimeType"] = "image/png"
+        return raw_png, "image/png"
+    preview, reason = encode_jpeg_preview(raw_png, options.max_bytes, options.max_edge)
+    if not preview:
+        info["inlinePreviewOmitted"] = True
+        info["inlinePreviewReason"] = reason or "preview_generation_failed"
+        return None, None
+    preview_path = run / "preview.jpg"
+    try:
+        if preview_path.resolve() != preview_path:
+            raise OSError("Unexpected preview path redirection.")
+        with preview_path.open("xb") as file:
+            file.write(preview)
+        info["previewPath"] = str(preview_path)
+    except OSError:
+        pass
+    info["inlinePreviewBytes"] = len(preview)
+    info["inlinePreviewMimeType"] = "image/jpeg"
+    return preview, "image/jpeg"
+
+
+def response(info, image=None, mime_type="image/png", is_error=None):
     content = [{"type": "text", "text": json.dumps(info, ensure_ascii=False)}]
     if image:
-        content.append({"type": "image", "mimeType": "image/png", "data": base64.b64encode(image).decode("ascii")})
-    return {"content": content, "isError": not image}
+        content.append({"type": "image", "mimeType": mime_type, "data": base64.b64encode(image).decode("ascii")})
+    failed = (not image) if is_error is None else bool(is_error)
+    return {"content": content, "isError": failed}
 
 
-def generate(binaries, prompt, cancelled):
+def generate(binaries, prompt, cancelled, preview=None):
     info = {"instruction": "Do not retry this call. Other requested frames are independent.",
             "cliModelRequested": MODEL, "cliCredits": None, "creditsStatus": "unavailable"}
+    options = preview if preview is not None else resolve_preview_options()
     try:
         for path in vars(binaries).values():
             if path and not path.is_file():
@@ -369,7 +541,8 @@ def generate(binaries, prompt, cancelled):
         with path.open("xb") as file:
             file.write(data)
         info.update(path=str(path), width=width, height=height)
-        return response(info, data)
+        preview_data, preview_mime = make_inline_preview(run, data, info, options)
+        return response(info, preview_data, mime_type=preview_mime or "image/png", is_error=False)
     except Failure as exc:
         info["error"] = str(exc)
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
@@ -387,11 +560,11 @@ def reply(rid, result=None, error=None):
         print(json.dumps(message, separators=(",", ":")), flush=True)
 
 
-def invoke(binaries, rid, prompt, cancelled):
-    reply(rid, generate(binaries, prompt, cancelled))
+def invoke(binaries, rid, prompt, cancelled, preview=None):
+    reply(rid, generate(binaries, prompt, cancelled, preview=preview))
 
 
-def serve(binaries):
+def serve(binaries, preview=None):
     seen = set()
     active = {}
     initialized = False
@@ -440,7 +613,8 @@ def serve(binaries):
                 # Request IDs, not prompts or outer turns, identify independent calls.
                 active = {key: job for key, job in active.items() if job[1].is_alive()}
                 cancelled = threading.Event()
-                thread = threading.Thread(target=invoke, args=(binaries, rid, args["prompt"].strip(), cancelled))
+                thread = threading.Thread(target=invoke,
+                                          args=(binaries, rid, args["prompt"].strip(), cancelled, preview))
                 seen.add(rid)
                 active[rid] = (cancelled, thread)
                 thread.start()
@@ -452,11 +626,27 @@ def serve(binaries):
         thread.join()
 
 
+def parse_server_args(argv=None):
+    parser = argparse.ArgumentParser()
+    for name in ("copilot", "pwsh", "gh", "node"):
+        parser.add_argument("--" + name, type=Path, required=name != "node")
+    parser.add_argument("--inline-mode", choices=INLINE_MODES, default=None)
+    parser.add_argument("--full-inline", action="store_true")
+    parser.add_argument("--preview-max-bytes", type=int, default=None)
+    parser.add_argument("--preview-max-edge", type=int, default=None)
+    parsed = parser.parse_args(argv)
+    if parsed.full_inline and parsed.inline_mode not in (None, "full"):
+        parser.error(f"--full-inline cannot be combined with --inline-mode={parsed.inline_mode}.")
+    if parsed.preview_max_bytes is not None and not 1 <= parsed.preview_max_bytes <= MAX_PNG:
+        parser.error(f"--preview-max-bytes must be between 1 and {MAX_PNG}.")
+    if parsed.preview_max_edge is not None and not 1 <= parsed.preview_max_edge <= 4096:
+        parser.error("--preview-max-edge must be between 1 and 4096.")
+    binaries = argparse.Namespace(copilot=parsed.copilot, pwsh=parsed.pwsh, gh=parsed.gh, node=parsed.node)
+    return binaries, resolve_preview_options(parsed)
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--pre-tool"]:
         pre_tool()
     else:
-        parser = argparse.ArgumentParser()
-        for name in ("copilot", "pwsh", "gh", "node"):
-            parser.add_argument("--" + name, type=Path, required=name != "node")
-        serve(parser.parse_args())
+        serve(*parse_server_args())

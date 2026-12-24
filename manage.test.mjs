@@ -24,7 +24,7 @@ test('optional image setup, ownership, rollback and repeated frame calls are iso
   }
   const { stdout } = await execute(python, ['-I', '-B', '-c', 'import sys; print(int(sys.version_info >= (3, 12)))']);
   if (stdout.trim() !== '1') { t.skip('Optional image tests require Python 3.12+'); return; }
-  await execute(python, ['-I', '-B', '-X', 'utf8', join('image', 'test_image.py')], { windowsHide: true, timeout: 90_000 });
+  await execute(python, ['-I', '-B', '-X', 'utf8', join('image', 'test_image.py')], { windowsHide: true, timeout: 120_000 });
 });
 
 async function fixture(t) {
