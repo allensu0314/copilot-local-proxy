@@ -77,8 +77,10 @@ def dependencies(temp, *, with_proxy=False):
     if not version.strip().isdigit() or int(version) < 7:
         raise Failure("PowerShell 7 or later is required.")
     run([DECODER, "-NoProfile", "-NonInteractive", "-Command",
-         "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Drawing"],
-        cwd=temp, hint="Windows PowerShell and System.Drawing are required to verify PNG files.")
+         "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Drawing; "
+         "if (-not ([Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object MimeType -eq 'image/jpeg')) "
+         "{ throw 'Missing JPEG encoder' }"],
+        cwd=temp, hint="Windows PowerShell and System.Drawing (PNG/JPEG) are required to verify PNGs and build inline previews.")
     codex = find("codex", npm=True)
     if not codex or with_proxy:
         path = run([pwsh, "-NoProfile", "-NonInteractive", "-Command",
@@ -476,7 +478,11 @@ def main(action, with_proxy=False):
                 ensure_proxy(home, original, binaries, action == "check")
             if action == "check":
                 print(f"OK: {SERVER} / {TOOL['name']} discovered. No image or inference request was made.")
-                print("Registration:", "installed" if previous else "not installed (ready to install)")
+                status = "not installed (ready to install)"
+                if previous:
+                    status = ("installed" if installed == code
+                              else "installed (update available; run node manage.mjs image install)")
+                print("Registration:", status)
                 return
             folder.mkdir(parents=True, exist_ok=True)
             change(script, installed, code)

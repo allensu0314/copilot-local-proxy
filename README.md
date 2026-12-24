@@ -47,7 +47,7 @@ archive, `npm install` or `pip install` is needed. Cloning does not run setup.
   (`gh.exe`) and the [official Copilot CLI](https://docs.github.com/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli)
   on PATH. Copilot can be an `.exe` or the npm PowerShell launcher. It must
   support tool filtering, `preToolUse` hooks, JSONL and `--usage-output-file`.
-  Windows PowerShell and System.Drawing decode the PNGs.
+  Windows PowerShell and System.Drawing decode the PNGs and build compact JPEG inline previews.
 - Use Codex 0.134+ with v2 profiles and `mcp add` / `mcp list --json`
   (tested with 0.179.0). Setup finds the desktop app's bundled CLI or
   `codex.exe` on PATH. MCP-only setup also accepts a Codex npm `.ps1` launcher.
@@ -118,16 +118,31 @@ the same sunrise description, then a close-up of breaking waves. Report each
 path, dimensions and usage. Do not retry failures.
 ```
 
-Each call takes just `prompt` and produces one validated PNG in a separate
-`copilot-image\runs\<UUID>\` under the Codex home. Calls can repeat, including
-identical prompts, in one turn. There is no added frame/credit cap or
-per-frame confirmation in the MCP. **Host approval and billing policies still
-apply**; noninteractive sessions may deny tools. Each isolated CLI run permits
-one text-to-image operation, times out after 210 seconds and is not retried.
-Even a failed call can consume credits. `cliCredits` is the CLI total; do
-not add `imageCredits` again. `partial` is a subtotal and `unavailable`
-does not mean free. Outer Codex inference is separate. An `unconfirmedPath`
-on error is not a successful result.
+Each call takes just `prompt` and saves one validated lossless PNG untouched at
+`copilot-image\runs\<UUID>\image.png` under the Codex home (`path` in the JSON
+text block). When the original PNG exceeds 160 KiB, the MCP returns a compact
+JPEG inline preview (`image/jpeg`, `<= 160 KiB`, max edge `768 px`, also saved
+as `preview.jpg`) using built-in Windows `System.Drawing` so large frames do
+not bloat Codex or proxy payloads; smaller PNGs are returned inline as
+`image/png`. If preview encoding fails or cannot meet the byte budget, the call
+still succeeds (`isError: false`) with the lossless `path` and omits the inline
+image (`inlinePreviewOmitted: true`). To override inline behavior without
+changing the saved PNG, set environment variables (or equivalent server flags):
+`COPILOT_IMAGE_FULL_INLINE=1` or `COPILOT_IMAGE_INLINE_MODE=full`
+(`--full-inline` / `--inline-mode full`) to return the full lossless PNG inline,
+`COPILOT_IMAGE_INLINE_MODE=none` (`--inline-mode none`) to return metadata and
+`path` only, or tune `COPILOT_IMAGE_PREVIEW_MAX_BYTES` (`--preview-max-bytes`,
+default `163840`) and `COPILOT_IMAGE_PREVIEW_MAX_EDGE` (`--preview-max-edge`,
+default `768`).
+
+Calls can repeat, including identical prompts, in one turn. There is no added
+frame/credit cap or per-frame confirmation in the MCP. **Host approval and
+billing policies still apply**; noninteractive sessions may deny tools. Each
+isolated CLI run permits one text-to-image operation, times out after 210
+seconds and is not retried. Even a failed call can consume credits.
+`cliCredits` is the CLI total; do not add `imageCredits` again. `partial` is a
+subtotal and `unavailable` does not mean free. Outer Codex inference is
+separate. An `unconfirmedPath` on error is not a successful result.
 
 ### Troubleshooting and removal
 
@@ -138,8 +153,11 @@ on error is not a successful result.
   and inspect rather than overwriting it. See [proxy diagnostics](#status-and-troubleshooting).
   The two installs are not one transaction. A failed proxy installer can leave
   partial state; if the proxy succeeded but the MCP failed, fix the error and
-  rerun only `node manage.mjs image install`. This also updates the MCP after
-  moving a CLI. Repeating setup does not add duplicate registrations.
+  rerun only `node manage.mjs image install`. This also updates the managed user
+  script (`copilot-image\copilot_image.py`) after pulling repository updates or
+  moving a CLI (unless the installed script was modified locally). Open a new
+  local Codex session after updating. Repeating setup does not add duplicate
+  registrations.
 - `node manage.mjs image remove` removes only the managed user registration
   and script, preserving other settings, images, usage files and logins.
   `node manage.mjs uninstall` from the owning proxy checkout removes the
