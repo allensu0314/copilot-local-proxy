@@ -7,9 +7,25 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { once } from 'node:events';
 import { createProxy } from './server.mjs';
-import { providerConfiguration } from './manage.mjs';
+import { findExecutable, providerConfiguration } from './manage.mjs';
 
 const execute = promisify(execFile);
+
+test('image preflight can recognize another managed checkout without giving this checkout ownership',
+  { skip: process.platform !== 'win32' }, async () => {
+    await execute(await findExecutable('pwsh.exe'), ['-NoProfile', '-NonInteractive', '-Command', `
+      $ErrorActionPreference = 'Stop'
+      . .\\windows-task.ps1
+      $other = Join-Path $PWD 'other checkout'
+      $action = @{ WorkingDirectory = $other; Execute = $proxyTaskLauncher
+        Arguments = (Get-ProxyTaskArguments $other) + ' "' + (Join-Path $PSHOME 'pwsh.exe') + '"' }
+      $task = @{ Actions = @($action) }
+      if (Test-ProxyTaskOwnership $task) { throw 'Accepted another checkout' }
+      if (-not (Test-ProxyTaskOwnership $task $other)) { throw 'Did not recognize the recorded owner' }
+      $action.Arguments = $action.Arguments.Replace('run-hidden.js', 'other-run-hidden.js')
+      if (Test-ProxyTaskOwnership $task $other) { throw 'Accepted a different task launcher' }
+    `], { windowsHide: true, timeout: 15_000 });
+  });
 
 test('Windows task launcher runs the supervisor without a visible console and preserves its exit status',
   { skip: process.platform !== 'win32' }, async () => {
@@ -27,7 +43,7 @@ test('Windows task launcher runs the supervisor without a visible console and pr
         'exit 23',
       ].join('\r\n'));
       const wscript = join(process.env.SystemRoot, 'System32', 'wscript.exe');
-      const powershell = join(process.env.ProgramFiles, 'PowerShell', '7', 'pwsh.exe');
+      const powershell = await findExecutable('pwsh.exe');
       await assert.rejects(execute(wscript, ['//B', '//NoLogo', '//E:JScript', resolve('run-hidden.js'), powershell],
         { cwd: root, timeout: 15_000 }), error => {
         assert.equal(error.code, 23);
@@ -38,7 +54,7 @@ test('Windows task launcher runs the supervisor without a visible console and pr
 
 test('installed Codex recovers transient failures and recognizes oversized context',
   { skip: process.platform !== 'win32' }, async t => {
-    const powershell = join(process.env.ProgramFiles, 'PowerShell', '7', 'pwsh.exe');
+    const powershell = await findExecutable('pwsh.exe');
     const { stdout } = await execute(powershell, ['-NoProfile', '-NonInteractive', '-Command',
       "$app = Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1; " +
       "if ($app) { Join-Path $app.InstallLocation 'app\\resources\\codex.exe' }"],
@@ -139,7 +155,7 @@ test('installed Codex recovers transient failures and recognizes oversized conte
 
 test('installed Codex stays connected across long silent reasoning pauses via proxy SSE keepalive events',
   { skip: process.platform !== 'win32' }, async t => {
-    const powershell = join(process.env.ProgramFiles, 'PowerShell', '7', 'pwsh.exe');
+    const powershell = await findExecutable('pwsh.exe');
     const { stdout } = await execute(powershell, ['-NoProfile', '-NonInteractive', '-Command',
       "$app = Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1; " +
       "if ($app) { Join-Path $app.InstallLocation 'app\\resources\\codex.exe' }"],
@@ -235,8 +251,9 @@ test('desktop integration backs up config, is idempotent, and restores only owne
       await writeFile(config, original);
       const profile = '[model_providers.copilot-local]\nname = "Synthetic"\nbase_url = "http://127.0.0.1:39117/v1"\n';
       await writeFile(join(codex, 'copilot-local.config.toml'), profile);
+      const powershell = await findExecutable('pwsh.exe');
       const run = async (...args) => {
-        await execute(join(process.env.ProgramFiles, 'PowerShell', '7', 'pwsh.exe'),
+        await execute(powershell,
           ['-NoProfile', '-NonInteractive', '-File', resolve('configure-desktop.ps1'), ...args],
           { env: { ...process.env, USERPROFILE: home, LOCALAPPDATA: local }, timeout: 15000, windowsHide: true });
       };

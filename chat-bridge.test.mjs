@@ -13,7 +13,7 @@ import {
   chatCompletionToResponse,
   codexCatalogForModels,
 } from './chat-bridge.mjs';
-import { providerConfiguration } from './manage.mjs';
+import { findExecutable, providerConfiguration } from './manage.mjs';
 
 const execute = promisify(execFile);
 const localToken = 'synthetic-gemini-bridge-test-key-not-real';
@@ -646,7 +646,7 @@ test('serves Codex remote model catalog for /v1/models?client_version= without f
 
 test('installed Codex app-server lists Gemini 4 Neon in model/list when entitled on Copilot',
   { skip: process.platform !== 'win32' }, async t => {
-    const powershell = join(process.env.ProgramFiles, 'PowerShell', '7', 'pwsh.exe');
+    const powershell = await findExecutable('pwsh.exe');
     const { stdout } = await execute(powershell, ['-NoProfile', '-NonInteractive', '-Command',
       "$app = Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1; " +
       "if ($app) { Join-Path $app.InstallLocation 'app\\resources\\codex.exe' }"],
@@ -722,7 +722,7 @@ test('installed Codex app-server lists Gemini 4 Neon in model/list when entitled
 
 test('installed Codex completes a multi-turn gemini-4-neon session through the Chat Completions bridge',
   { skip: process.platform !== 'win32' }, async t => {
-    const powershell = join(process.env.ProgramFiles, 'PowerShell', '7', 'pwsh.exe');
+    const powershell = await findExecutable('pwsh.exe');
     const { stdout } = await execute(powershell, ['-NoProfile', '-NonInteractive', '-Command',
       "$app = Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1; " +
       "if ($app) { Join-Path $app.InstallLocation 'app\\resources\\codex.exe' }"],

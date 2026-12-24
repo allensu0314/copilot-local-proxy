@@ -42,7 +42,7 @@ async function atomicWrite(path, text, mode = 0o600) {
 }
 
 export async function findExecutable(name, { platform = process.platform, env = process.env } = {}) {
-  const names = platform === 'win32' ? [name + '.exe', name + '.cmd', name] : [name];
+  const names = platform === 'win32' && !name.endsWith('.exe') ? [name + '.exe', name + '.cmd', name] : [name];
   const paths = (env.PATH || '').split(delimiter).filter(Boolean);
   if (platform === 'darwin') paths.push('/opt/homebrew/bin', '/usr/local/bin');
   for (const directory of paths) {
@@ -57,6 +57,13 @@ export async function findExecutable(name, { platform = process.platform, env = 
     }
   }
   throw new Error(`${name} was not found on PATH. Install it before setting up the proxy.`);
+}
+
+export async function findImagePython() {
+  // Do not launch the Microsoft Store installer alias during a dependency check.
+  const path = (process.env.PATH || '').split(delimiter)
+    .filter(dir => isAbsolute(dir) && !/\\Microsoft\\WindowsApps\\?$/i.test(dir)).join(delimiter);
+  return findExecutable('python.exe', { env: { PATH: path } });
 }
 
 export function providerConfiguration({ port, nodePath = process.execPath, directory = sourceDir, configPath }) {
@@ -279,6 +286,10 @@ async function main() {
   } else if (command === 'codex') {
     if (process.platform === 'win32') await runInherited('pwsh.exe', ['-NoProfile', '-NonInteractive', '-File', join(sourceDir, 'codex.ps1'), ...args]);
     else await runInherited(process.env.COPILOT_PROXY_CODEX_PATH || await findExecutable('codex'), ['--profile', 'copilot-local', ...args]);
+  } else if (command === 'image') {
+    if (process.platform !== 'win32') throw new Error('The optional Copilot image MCP currently requires Windows.');
+    const python = await findImagePython();
+    await runInherited(python, ['-I', '-B', '-X', 'utf8', join(sourceDir, 'image', 'install.py'), ...args]);
   } else if (command === 'install') {
     const { values } = parseArgs({ args, options: { port: { type: 'string', default: '39117' }, desktop: { type: 'boolean' }, 'no-service': { type: 'boolean' } } });
     const port = Number(values.port);
@@ -297,7 +308,11 @@ async function main() {
     else { await uninstallPortable(); console.log('Removed the managed service, local key, and client integration. Logs and configuration backups are retained.'); }
   } else {
     if (command && !['help', '--help', '-h'].includes(command)) throw new Error(`Unknown command: ${command}`);
-    console.log('Usage: node manage.mjs install [--port 39117] [--desktop] [--no-service]\n       node manage.mjs codex [Codex arguments]\n       node manage.mjs token\n       node manage.mjs uninstall\n\nStart the configured proxy in the foreground with npm start.\n--no-service supports Linux/macOS without a user service manager.');
+    console.log('Usage: node manage.mjs install [--port 39117] [--desktop] [--no-service]\n' +
+      '       node manage.mjs codex [Codex arguments]\n       node manage.mjs token\n       node manage.mjs uninstall\n' +
+      '       node manage.mjs image <check|install> [--with-proxy]  (Windows)\n' +
+      '       node manage.mjs image remove                       (Windows, MCP only)\n\n' +
+      'Start the configured proxy in the foreground with npm start.\n--no-service supports Linux/macOS without a user service manager.');
   }
 }
 

@@ -5,10 +5,27 @@ import { tmpdir } from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { join, resolve } from 'node:path';
-import { configureClient, providerConfiguration, installPortable, uninstallPortable, serviceDefinition } from './manage.mjs';
+import { configureClient, providerConfiguration, installPortable, uninstallPortable, serviceDefinition, findImagePython } from './manage.mjs';
 import { loadRuntimeConfiguration } from './runtime.mjs';
 
 const execute = promisify(execFile);
+
+test('optional image setup, ownership, rollback and repeated frame calls are isolated', async t => {
+  if (process.platform !== 'win32') {
+    await assert.rejects(execute(process.execPath, ['manage.mjs', 'image', 'check']), /requires Windows/);
+    return;
+  }
+  let python;
+  try { python = await findImagePython(); }
+  catch (error) {
+    if (!error.message.includes('python.exe was not found')) throw error;
+    t.skip('Optional image tests require Python 3.12+');
+    return;
+  }
+  const { stdout } = await execute(python, ['-I', '-B', '-c', 'import sys; print(int(sys.version_info >= (3, 12)))']);
+  if (stdout.trim() !== '1') { t.skip('Optional image tests require Python 3.12+'); return; }
+  await execute(python, ['-I', '-B', '-X', 'utf8', join('image', 'test_image.py')], { windowsHide: true, timeout: 90_000 });
+});
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'copilot setup test '));

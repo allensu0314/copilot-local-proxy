@@ -4,14 +4,15 @@ A dependency-free Node HTTP service forwarding OpenAI Responses requests to
 `https://api.githubcopilot.com`. Native Responses models forward untouched to
 `/responses`; `gemini-4-neon` (Gemini 4 Neon) is bridged to Copilot's
 `/chat/completions` endpoint so Codex can use it over `wire_api = "responses"`.
-No VS Code, nested coding agent, or external database is involved. Codex
-executes its own tools. Copilot licensing, model access, organization policies,
+The proxy itself needs no VS Code, nested coding agent, or external database.
+Codex executes its own tools. Copilot licensing, model access, organization policies,
 and usage limits still apply. The Copilot endpoint is not a guaranteed public
 third-party API and may change.
 
 ## Set up with a coding agent
 
-Paste this into an agent running on the computer where you use Codex:
+**Proxy only (Windows, Linux, macOS):** paste this into an agent running on
+the computer where you use Codex. The real verification request can consume usage.
 
 ```text
 Set up the local Copilot proxy for me using https://github.com/allensu0314/copilot-local-proxy. Follow AGENTS.md, use the dedicated Codex CLI profile, and verify it with a real request.
@@ -19,6 +20,130 @@ Set up the local Copilot proxy for me using https://github.com/allensu0314/copil
 
 For Codex desktop, replace “use the dedicated Codex CLI profile” with “make it
 the default for new local Codex desktop chats.” [Agent setup guide](AGENTS.md)
+
+## Agent quick start: optional image MCP (Windows)
+
+For **the proxy plus image generation**, give your local agent this instead:
+
+```text
+Use the Windows image quick start in https://github.com/allensu0314/copilot-local-proxy.
+Work as my Codex user. Check the platform and versions; let me complete any login.
+From a trusted permanent clone run: node manage.mjs image check --with-proxy
+Only if preflight passes, run: node manage.mjs image install --with-proxy
+Leave a healthy proxy, desktop defaults, other MCPs and approvals alone.
+Run node manage.mjs image check and report the registration and discovered tool.
+Do not send inference or image requests.
+```
+
+The proxy routes **Codex inference**. The optional `copilot_image` stdio MCP
+uses the **official GitHub Copilot CLI** separately for text-to-image calls
+(`gpt-6.3-astra` and its `image_generation` tool). No image API key, external
+archive, `npm install` or `pip install` is needed. Cloning does not run setup.
+
+### Before installing
+
+- Use Windows 10/11 on the same machine and OS account as Codex. Put Node.js
+  22+, Python 3.12+ (`python.exe`), PowerShell 7 (`pwsh.exe`), GitHub CLI
+  (`gh.exe`) and the [official Copilot CLI](https://docs.github.com/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli)
+  on PATH. Copilot can be an `.exe` or the npm PowerShell launcher. It must
+  support tool filtering, `preToolUse` hooks, JSONL and `--usage-output-file`.
+  Windows PowerShell and System.Drawing decode the PNGs.
+- Use Codex 0.134+ with v2 profiles and `mcp add` / `mcp list --json`
+  (tested with 0.179.0). Setup finds the desktop app's bundled CLI or
+  `codex.exe` on PATH. MCP-only setup also accepts a Codex npm `.ps1` launcher.
+- Sign in with **your own** GitHub account: `gh auth login --hostname github.com`.
+  Use `copilot login` if the official CLI also prompts you to sign in. Its
+  isolated image sessions rely on the saved `gh` login, not a temporary
+  environment token. Your plan and organization must allow the Copilot CLI,
+  Astra and image generation; the proxy also needs `gpt-6.1-sol`. Setup checks
+  `gh` login and CLI capabilities, not image entitlement or available credits.
+  It does not elevate, install global dependencies or sign in for you.
+
+### From a trusted clone
+
+For a first proxy install, use a **permanent** full Git clone on a local fixed
+drive, not a temp directory or linked worktree. Use ASCII paths without `%`
+or `!` for the clone and `pwsh.exe` because of the Windows `.cmd` launcher.
+Spaces are fine. In PowerShell, from the desired parent directory:
+
+```powershell
+git clone https://github.com/allensu0314/copilot-local-proxy.git
+cd copilot-local-proxy
+```
+
+Run these from the repository root. The second command includes preflight
+and is the **one-command setup**:
+
+```powershell
+node manage.mjs image check --with-proxy
+node manage.mjs image install --with-proxy
+```
+
+- **Healthy managed proxy:** setup checks the recorded source, task, CLI
+  profile and `/health` on the saved port, then installs only the MCP. It does
+  not switch checkouts, reinstall or restart the proxy.
+- **No proxy:** if there is no conflicting state and port `39117` is free,
+  setup runs `node manage.mjs install` once, verifies it, then installs the
+  MCP. This requires Task Scheduler and Windows Script Host, creates the
+  sign-in task and `copilot-local` **CLI profile**, and checks the online
+  model catalog. Use `node manage.mjs codex` to start that profile. This does
+  **not** make the proxy the desktop default. Only choose the separate
+  [desktop setup](#windows-linux-and-macos) if you want to change providers.
+- **MCP only:** use the commands below to keep your current inference
+  provider or use a nonstandard proxy. Combined setup requires the standard
+  Windows proxy state and `%USERPROFILE%\.codex`. MCP-only setup honors an
+  absolute `CODEX_HOME`, including spaces and non-ASCII characters.
+
+```powershell
+node manage.mjs image check
+node manage.mjs image install
+```
+
+### Verify and use
+
+After either install, run `node manage.mjs image check`. Look for
+`Registration: installed` and `copilot_image / generate_copilot_image`.
+This checks the effective Codex registration and actually starts the MCP
+and lists its tools; it does not generate an image. Open a **new local Codex
+session** using the same user configuration. Check `/mcp` in interactive
+Codex for `generate_copilot_image`. Reopen the app if an existing session
+cached the old tool list. Bots using a separate home or not inheriting host
+MCPs do not gain this tool.
+
+Example request that **may consume credits**, only when you want images:
+
+```text
+Use generate_copilot_image for three coastal keyframes in this turn: two with
+the same sunrise description, then a close-up of breaking waves. Report each
+path, dimensions and usage. Do not retry failures.
+```
+
+Each call takes just `prompt` and produces one validated PNG in a separate
+`copilot-image\runs\<UUID>\` under the Codex home. Calls can repeat, including
+identical prompts, in one turn. There is no added frame/credit cap or
+per-frame confirmation in the MCP. **Host approval and billing policies still
+apply**; noninteractive sessions may deny tools. Each isolated CLI run permits
+one text-to-image operation, times out after 210 seconds and is not retried.
+Even a failed call can consume credits. `cliCredits` is the CLI total; do
+not add `imageCredits` again. `partial` is a subtotal and `unavailable`
+does not mean free. Outer Codex inference is separate. An `unconfirmedPath`
+on error is not a successful result.
+
+### Troubleshooting and removal
+
+- Missing CLI, denied script or invalid login: install/update the indicated
+  official tool, check your PowerShell policy and saved `gh` login, then run
+  preflight again. For a 403 or 429 check organization access or usage limits.
+- Conflicting server, modified script, task, port or incomplete state: stop
+  and inspect rather than overwriting it. See [proxy diagnostics](#status-and-troubleshooting).
+  The two installs are not one transaction. A failed proxy installer can leave
+  partial state; if the proxy succeeded but the MCP failed, fix the error and
+  rerun only `node manage.mjs image install`. This also updates the MCP after
+  moving a CLI. Repeating setup does not add duplicate registrations.
+- `node manage.mjs image remove` removes only the managed user registration
+  and script, preserving other settings, images, usage files and logins.
+  `node manage.mjs uninstall` from the owning proxy checkout removes the
+  proxy separately. Neither command removes the other component.
 
 ## Windows, Linux, and macOS
 
@@ -103,8 +228,9 @@ and 24, including native service-file validation on Unix.
 
 ## Windows installed usage
 
-Open the installed **Codex desktop app**, select **Codex** mode, and start a
-**new local chat**. On this app build the window is titled ChatGPT. The desktop
+If you enabled `--desktop`, open the installed **Codex desktop app**, select
+**Codex** mode, and start a **new local chat**. On this app build the window
+is titled ChatGPT. The desktop
 default provider is **Local GitHub Copilot**; no terminal command, VS Code
 window, or environment variable is needed. Existing chats may retain their
 previous provider. If a new chat retains the old provider, fully quit and reopen

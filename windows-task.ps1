@@ -1,14 +1,18 @@
-$proxyTaskLauncher = Join-Path ([Environment]::GetFolderPath('System')) 'wscript.exe'
-$proxyTaskArguments = '//B //NoLogo //E:JScript "' + (Join-Path $PSScriptRoot 'run-hidden.js') + '"'
-$proxyLegacyTaskArguments = '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -WindowStyle Hidden -File "' + (Join-Path $PSScriptRoot 'run.ps1') + '"'
+function Get-ProxyTaskArguments($Directory) {
+    return '//B //NoLogo //E:JScript "' + (Join-Path $Directory 'run-hidden.js') + '"'
+}
 
-function Test-ProxyTaskOwnership($Task) {
+$proxyTaskLauncher = Join-Path ([Environment]::GetFolderPath('System')) 'wscript.exe'
+$proxyTaskArguments = Get-ProxyTaskArguments $PSScriptRoot
+
+function Test-ProxyTaskOwnership($Task, $Directory = $PSScriptRoot) {
     $actions = @($Task.Actions)
-    if ($actions.Count -ne 1 -or $actions[0].WorkingDirectory -ne $PSScriptRoot) { return $false }
+    if ($actions.Count -ne 1 -or $actions[0].WorkingDirectory -ne $Directory) { return $false }
     $action = $actions[0]
-    if ($action.Arguments -eq $proxyLegacyTaskArguments) {
+    $legacy = '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -WindowStyle Hidden -File "' + (Join-Path $Directory 'run.ps1') + '"'
+    if ($action.Arguments -eq $legacy) {
         return [IO.Path]::GetFileName($action.Execute) -eq 'pwsh.exe'
     }
     return ($action.Execute -eq $proxyTaskLauncher -and
-        $action.Arguments -match ('^' + [regex]::Escape($proxyTaskArguments) + ' "[^"]+\\pwsh\.exe"$'))
+        $action.Arguments -match ('^' + [regex]::Escape((Get-ProxyTaskArguments $Directory)) + ' "[^"]+\\pwsh\.exe"$'))
 }
