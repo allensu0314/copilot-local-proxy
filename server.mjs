@@ -12,6 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { once } from 'node:events';
 import { channel } from 'node:diagnostics_channel';
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
+import { gzipIfUseful, loadPreviewCodec, previewToolHistory } from './upload.mjs';
 import {
   chatCompletionToResponse,
   chatCompletionsToResponsesStream,
@@ -566,11 +567,13 @@ async function* responseEvents(body, { signal, heartbeatMs, state, deferPrefix =
 
 export function createProxy({
   localToken, getProviderToken, fetchImpl, log = () => {},
+  upstreamGzip = false, historyPreviews = false,
   maxBodyBytes = 128 * 1024 * 1024, maxConcurrent = 8, timeoutMs = 600_000,
   maxQueued = 8, queueTimeoutMs = 15_000, heartbeatMs = 15_000,
   connectionRetryDelaysMs = [250, 1_000, 4_000, 10_000, 20_000],
 }) {
   if (typeof localToken !== 'string' || localToken.length < 32) throw new Error('A strong local bearer key is required.');
+  const previewCodec = historyPreviews ? loadPreviewCodec(log) : null;
   let httpsAgent;
   let httpAgent;
   if (!fetchImpl) {
@@ -596,6 +599,7 @@ export function createProxy({
     let counted = false;
     let queueWaitMs;
     let rateLimitCode;
+    let uploadStats;
     let abortReason;
     let streaming = false;
     let streamState = { last_event: 'none' };
@@ -682,6 +686,15 @@ export function createProxy({
       let upstreamPath = isCodexCatalog ? '/models' : req.url.slice(3);
       let upstreamBody;
       let chatBridge = null;
+      let tryGzip = false;
+      let gzipped = false;
+      let plainBytes;
+      const uploadLog = entry => log({ ...entry, request_id: requestId });
+      const setNativeBody = async bytes => {
+        plainBytes = bytes.byteLength;
+        upstreamBody = tryGzip ? await gzipIfUseful(bytes, uploadLog) : bytes;
+        gzipped = upstreamBody !== bytes;
+      };
       if (isResponses) {
         raw = await readBody(req, maxBodyBytes);
         try { body = JSON.parse(raw); } catch {
@@ -707,7 +720,16 @@ export function createProxy({
             throw error;
           }
         } else {
-          upstreamBody = raw;
+          const optimize = req.url === '/v1/responses' && isStateless(body) &&
+            (req.headers['content-encoding'] ?? 'identity').toLowerCase() === 'identity';
+          tryGzip = optimize && upstreamGzip;
+          if (optimize && previewCodec && Array.isArray(body.input)) {
+            const codec = await previewCodec;
+            if (codec && await previewToolHistory(body.input, codec, controller.signal, uploadLog)) {
+              raw = Buffer.from(JSON.stringify(body));
+            }
+          }
+          await setNativeBody(raw);
         }
       }
       let token = await getProviderToken();
@@ -717,6 +739,7 @@ export function createProxy({
           authorization: `Bearer ${token}`,
           accept: isModels || isCodexCatalog || !body.stream ? 'application/json' : 'text/event-stream',
           'content-type': 'application/json',
+          ...(gzipped ? { 'content-encoding': 'gzip' } : {}),
           'user-agent': 'copilot-local-proxy/1.0',
           'copilot-integration-id': 'copilot-developer-cli',
           'x-request-id': requestId,
@@ -731,6 +754,10 @@ export function createProxy({
           controller.signal.throwIfAborted();
           try {
             const result = await sendOnce();
+            if (tryGzip) uploadStats = {
+              upstream_encoding: gzipped ? 'gzip' : 'identity',
+              uncompressed_bytes: plainBytes, upstream_bytes: upstreamBody.byteLength,
+            };
             if (attempt > 1) log({
               event: 'upstream_connection_recovered', request_id: requestId,
               attempt, duration_ms: Date.now() - started,
@@ -797,10 +824,15 @@ export function createProxy({
             await rejectedEncryptedContent(result.body)) {
           const input = body.input.filter(item => !isEncryptedReasoning(item));
           if (input.length) {
-            upstreamBody = Buffer.from(JSON.stringify({ ...body, input }));
+            await setNativeBody(Buffer.from(JSON.stringify({ ...body, input })));
             log({ event: 'encrypted_reasoning_retry', request_id: requestId, removed: body.input.length - input.length });
             result = await send();
           }
+        }
+        if (gzipped && result.status === 415) {
+          await result.body?.cancel();
+          throw new ProxyError(415, 'copilot_gzip_rejected',
+            'Copilot rejected the compressed request. Disable COPILOT_PROXY_UPSTREAM_GZIP before retrying.');
         }
         if (!result.ok) {
           if (result.body && !Readable.isDisturbed(result.body)) await result.body.cancel();
@@ -964,6 +996,7 @@ export function createProxy({
         completed: res.writableFinished, duration_ms: Date.now() - started,
         ...(queueWaitMs !== undefined ? { queue_wait_ms: queueWaitMs } : {}),
         ...(rateLimitCode ? { error_code: rateLimitCode } : {}),
+        ...uploadStats,
         ...(streaming ? streamState : {}),
         ...(abortReason && (streaming || queueWaitMs !== undefined) ? { abort_reason: abortReason } : {}),
       });
@@ -1001,12 +1034,20 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     const { config, localToken } = await loadRuntimeConfiguration();
     delete process.env.COPILOT_PROXY_LOCAL_TOKEN;
     logPath = config.logPath;
-    const server = createProxy({ localToken, getProviderToken: githubTokenSource(config.ghPath, { log }), log });
+    const upstreamGzip = process.env.COPILOT_PROXY_UPSTREAM_GZIP === '1';
+    const historyPreviews = process.env.COPILOT_PROXY_HISTORY_PREVIEWS === '1';
+    const server = createProxy({
+      localToken, getProviderToken: githubTokenSource(config.ghPath, { log }), log,
+      upstreamGzip, historyPreviews,
+    });
     server.on('error', error => {
       log({ event: 'server_error', code: error.code || 'startup_error' });
       process.exitCode = 1;
     });
-    server.listen(config.port, '127.0.0.1', () => log({ event: 'listening', port: config.port }));
+    server.listen(config.port, '127.0.0.1', () => log({
+      event: 'listening', port: config.port, pid: process.pid,
+      upstream_gzip: upstreamGzip, history_previews: historyPreviews,
+    }));
     for (const signal of ['SIGINT', 'SIGTERM']) {
       process.on(signal, () => {
         server.close();

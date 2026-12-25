@@ -1,4 +1,4 @@
-param([ValidateRange(1024, 65535)][int]$Port = 39117, [switch]$Desktop)
+param([ValidateRange(1024, 65535)][int]$Port = 39117, [switch]$Desktop, [switch]$RestartOnly)
 $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'Run this installer with pwsh.exe (PowerShell 7).' }
 . (Join-Path $PSScriptRoot 'windows-task.ps1')
@@ -7,8 +7,6 @@ $profilePath = Join-Path $env:USERPROFILE '.codex\copilot-local.config.toml'
 $taskName = 'CopilotProxy'
 $marker = '# Managed by copilot-local-proxy'
 $nodePath = (Get-Command node.exe -ErrorAction Stop).Source
-$ghPath = (Get-Command gh.exe -ErrorAction Stop).Source
-$powershell = (Get-Command pwsh.exe -ErrorAction Stop).Source
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $sid = $identity.User.Value
 Write-Output 'Checking existing startup and client integration...'
@@ -16,6 +14,34 @@ $existingTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyConti
 if ($existingTask -and -not (Test-ProxyTaskOwnership $existingTask)) {
     throw 'A different CopilotProxy scheduled task already exists; refusing to replace it.'
 }
+$null = Read-ProxyUploadSettings $data
+if ($RestartOnly) {
+    if (-not $existingTask -or $existingTask.TaskPath -ne '\' -or $existingTask.State -ne 'Running' -or
+        $existingTask.Principal.UserId -notin $sid, $identity.Name, $env:USERNAME) {
+        throw 'Restart requires the current user''s running CopilotProxy task.'
+    }
+    $installed = Get-Content -LiteralPath (Join-Path $data 'installation.json') -Raw | ConvertFrom-Json
+    $workerId = [int](Get-Content -LiteralPath (Join-Path $data 'worker.pid') -Raw).Trim()
+    $worker = Get-CimInstance Win32_Process -Filter "ProcessId = $workerId"
+    if ($installed.sourceDir -ne $PSScriptRoot -or $installed.port -ne $Port -or
+        -not $worker -or $worker.ExecutablePath -ne $nodePath -or
+        -not $worker.CommandLine.EndsWith('"' + (Join-Path $PSScriptRoot 'server.mjs') + '"')) {
+        throw 'Restart requires the installed checkout, port and managed Node worker.'
+    }
+    $connections = @(Get-NetTCPConnection -LocalPort $Port -ErrorAction Stop)
+    $listeners = @($connections | Where-Object State -eq Listen)
+    if ($listeners.Count -ne 1 -or $listeners[0].OwningProcess -ne $workerId -or $listeners[0].LocalAddress -ne '127.0.0.1') {
+        throw 'The managed worker does not own the loopback listener.'
+    }
+    if ($connections | Where-Object { $_.State -notin 'Listen', 'TimeWait', 'Closed' }) {
+        throw 'Proxy connections are still open. Wait until idle and retry.'
+    }
+    Stop-ScheduledTask -TaskName $taskName -TaskPath '\'
+    Start-ScheduledTask -TaskName $taskName -TaskPath '\'
+    return
+}
+$ghPath = (Get-Command gh.exe -ErrorAction Stop).Source
+$powershell = (Get-Command pwsh.exe -ErrorAction Stop).Source
 if (-not (Test-Path -LiteralPath $proxyTaskLauncher -PathType Leaf)) {
     throw 'Windows Script Host (wscript.exe) is required for console-free startup.'
 }

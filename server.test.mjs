@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { gunzipSync, gzipSync } from 'node:zlib';
+import { gzipIfUseful, historicalToolImages, previewToolHistory } from './upload.mjs';
 import { once } from 'node:events';
 import { Agent as HttpAgent, createServer as createHttpServer, get } from 'node:http';
 import { createServer as createTcpServer } from 'node:net';
@@ -86,6 +89,214 @@ test('client tool output is forwarded untouched and classified as agent continua
   await (await post({ ...payload, input })).text();
   assert.equal(captured.headers['x-initiator'], 'agent');
   assert.deepEqual(JSON.parse(captured.body).input, input);
+});
+
+test('gzip is opt-in, byte-bounded and transparent to native tool streams over HTTP', async t => {
+  const received = [];
+  const events = 'data: {"type":"response.output_item.added","item":{"type":"function_call"}}\n\n' +
+    'data: {"type":"response.completed"}\n\n';
+  const peer = createHttpServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    received.push({ headers: req.headers, bytes: Buffer.concat(chunks) });
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(events);
+  });
+  peer.listen(0, '127.0.0.1');
+  await once(peer, 'listening');
+  t.after(() => {
+    peer.closeAllConnections();
+    return new Promise(resolve => peer.close(resolve));
+  });
+  const transport = createUpstreamFetch();
+  const fetchImpl = (_, init) => transport(`http://127.0.0.1:${peer.address().port}/responses`, init);
+  const plain = await fixture(t, { fetchImpl });
+  const logs = [];
+  const enabled = await fixture(t, { fetchImpl, upstreamGzip: true, log: entry => logs.push(entry) });
+  const input = [{ role: 'user', content: '\u56fe'.repeat(5000) },
+    { type: 'function_call', name: 'probe', call_id: 'c', arguments: '{}' },
+    { type: 'function_call_output', call_id: 'c', output: 'ok' }];
+  const json = JSON.stringify({ ...payload, store: false, input }, null, 2);
+  const raw = Buffer.from(json + ' '.repeat(16384 - Buffer.byteLength(json)));
+  for (const [client, bytes, encoding, compressed] of [
+    [plain, raw, undefined, false], [enabled, raw.subarray(0, -1), undefined, false],
+    [enabled, raw, 'identity', true], [enabled, raw, 'br', false],
+  ]) {
+    const r = await client.post(undefined, { body: bytes,
+      headers: { ...headers, ...(encoding ? { 'content-encoding': encoding } : {}) } });
+    assert.equal(await r.text(), events);
+    const sent = received.shift();
+    assert.equal(sent.headers['x-initiator'], 'agent');
+    assert.equal(sent.headers['content-encoding'], compressed ? 'gzip' : undefined);
+    assert.equal(Number(sent.headers['content-length']), sent.bytes.length);
+    assert.deepEqual(compressed ? gunzipSync(sent.bytes) : sent.bytes, bytes);
+    if (client === enabled) {
+      const entry = logs.find(e => e.event === 'request' && e.request_id === r.headers.get('x-request-id'));
+      assert.equal(entry.upstream_encoding, encoding === 'br' ? undefined : compressed ? 'gzip' : 'identity');
+      if (entry.upstream_encoding) {
+        assert.equal(entry.uncompressed_bytes, bytes.length);
+        assert.equal(entry.upstream_bytes, sent.bytes.length);
+      }
+    }
+    if (compressed) assert.ok(sent.bytes.length <= raw.length * 0.9);
+  }
+  assert.doesNotMatch(JSON.stringify(logs), /synthetic-upstream-token|\u56fe/);
+  const encoded = await enabled.post(undefined, { headers: { ...headers, 'content-encoding': 'gzip' }, body: gzipSync(raw) });
+  assert.equal(encoded.status, 400);
+  assert.equal(received.length, 0);
+  const noise = randomBytes(32768);
+  assert.equal(await gzipIfUseful(noise, assert.fail), noise);
+});
+
+test('upload optimization skips stateful requests, compaction and the Chat Completions bridge', async t => {
+  const calls = [];
+  const { post, base } = await fixture(t, { upstreamGzip: true, fetchImpl: async (url, init) => {
+    calls.push({ url, ...init });
+    return new Response('{}', { status: 400 });
+  } });
+  const body = { ...payload, input: 'large'.repeat(5000), store: false };
+  for (const extra of [{ store: true }, { previous_response_id: 'id' }, { conversation: 'id' }, { background: true }]) {
+    await (await post({ ...body, ...extra })).text();
+  }
+  await (await fetch(`${base}/v1/responses/compact`, { method: 'POST', headers, body: JSON.stringify(body) })).text();
+  await (await post({ ...body, model: 'gemini-4-neon' })).text();
+  assert.equal(calls.length, 6);
+  assert.ok(calls.at(-1).url.endsWith('/chat/completions'));
+  for (const call of calls) {
+    assert.equal(call.headers['content-encoding'], undefined);
+    assert.doesNotThrow(() => JSON.parse(call.body));
+  }
+});
+
+test('compression rejection and ambiguous errors never add an inference attempt', async t => {
+  const statuses = [415, 400, 502];
+  let calls = 0;
+  const { post } = await fixture(t, { upstreamGzip: true, fetchImpl: async (_, init) => {
+    assert.equal(init.headers['content-encoding'], 'gzip');
+    return new Response('PRIVATE', { status: statuses[calls++] });
+  } });
+  for (const status of statuses) {
+    const r = await post({ ...payload, input: 'text'.repeat(5000), store: false });
+    assert.equal(r.status, status);
+    const text = await r.text();
+    assert.doesNotMatch(text, /PRIVATE/);
+    if (status === 415) assert.match(text, /copilot_gzip_rejected/);
+  }
+  assert.equal(calls, 3);
+});
+
+test('a confirmed encrypted content retry recomputes encoding after rebuilding the body', async t => {
+  const calls = [];
+  const { post } = await fixture(t, { upstreamGzip: true, fetchImpl: async (_, init) => {
+    calls.push(init);
+    return calls.length === 1 ? new Response(encryptedRejection, { status: 400 }) : new Response('{}');
+  } });
+  const user = { role: 'user', content: 'Check' };
+  const input = [{ type: 'reasoning', encrypted_content: 'x'.repeat(20000) }, user];
+  const body = { ...payload, store: false, input };
+  assert.equal((await post(body)).status, 200);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].headers['content-encoding'], 'gzip');
+  assert.deepEqual(JSON.parse(gunzipSync(calls[0].body)), body);
+  assert.equal(calls[1].headers['content-encoding'], undefined);
+  assert.deepEqual(JSON.parse(calls[1].body), { ...body, input: [user] });
+});
+
+function imageTurn(id, images, type = 'function_call') {
+  return [
+    { type: 'message', role: 'user', content: `Inspect ${id}` },
+    { type, call_id: id, name: 'inspect', ...(type === 'function_call' ? { arguments: '{}' } : { input: '' }) },
+    { type: `${type}_output`, call_id: id, output: [{ type: 'input_text', text: 'Keep this' }, ...images] },
+  ];
+}
+
+test('only paired outputs before the latest image turn qualify; text follow-ups protect the entire turn', () => {
+  const image = id => ({ type: 'input_image', image_url: `data:image/png;base64,${id}` });
+  const first = imageTurn('1', [image('first')], 'custom_tool_call');
+  const latest = [...imageTurn('2', [image('recent')]), ...imageTurn('3', [image('new')]).slice(1)];
+  const orphan = { type: 'function_call_output', call_id: 'orphan', output: [image('unknown')] };
+  const user = { role: 'user', content: [image('user')] };
+  const history = [...first, orphan, user, ...latest, { role: 'user', content: 'Zoom in' }];
+  assert.deepEqual(historicalToolImages(history), [image('first')]);
+  assert.deepEqual(historicalToolImages(first), []);
+  assert.deepEqual(historicalToolImages([...first.slice(1), ...latest]), []);
+  assert.deepEqual(historicalToolImages([...first.slice(0, 2), user, first[2], ...latest]), []);
+});
+
+test('invalid, oversized, animated and protected images stay intact; codec failures are redacted', async () => {
+  const png = Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.alloc(192 * 1024)]);
+  const image = bytes => ({ type: 'input_image', image_url: `data:image/png;base64,${bytes.toString('base64')}` });
+  const parts = [
+    image(png), image(png.subarray(0, 100)), image(Buffer.concat([png, Buffer.from('acTL')])),
+    { ...image(png), detail: 'high' }, { ...image(png), detail: 'original' },
+    { type: 'input_image', image_url: 'https://example.test/image' },
+    { type: 'input_image', image_url: 'data:image/png;base64,' + '!'.repeat(262144) },
+    { type: 'input_image', image_url: 'data:image/jpeg;base64,' + 'A'.repeat(12 * 1024 * 1024) },
+  ];
+  const history = [...imageTurn('1', parts), ...imageTurn('2', [image(png)])];
+  const before = JSON.stringify(history);
+  const logs = [];
+  const fail = () => { throw new Error('PRIVATE'); };
+  assert.equal(await previewToolHistory(history, fail, new AbortController().signal, e => logs.push(e)), false);
+  assert.equal(JSON.stringify(history), before);
+  assert.deepEqual(logs, [{ event: 'history_previews', changed: 0, failed: 1, saved_url_bytes: 0 }]);
+  await assert.rejects(previewToolHistory(history, fail, AbortSignal.abort(), assert.fail), { name: 'AbortError' });
+});
+
+test('real previews preserve alpha, tool pairs, latest images and a stable prefix before optional gzip', async t => {
+  try { import.meta.resolve('sharp'); } catch (error) {
+    if (error.code !== 'ERR_MODULE_NOT_FOUND') throw error;
+    t.skip('Install optional sharp to exercise real image conversion');
+    return;
+  }
+  const { default: sharp } = await import('sharp');
+  const make = async channels => {
+    const pixels = Buffer.alloc(1024 * 768 * channels);
+    let seed = channels;
+    for (let i = 0; i < pixels.length; i++) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      pixels[i] = seed >>> 24;
+    }
+    const image = sharp(pixels, { raw: { width: 1024, height: 768, channels } });
+    const bytes = await (channels === 3 ? image.jpeg() : image.png()).toBuffer();
+    return { type: 'input_image', detail: 'auto',
+      image_url: `data:image/${channels === 3 ? 'jpeg' : 'png'};base64,${bytes.toString('base64')}` };
+  };
+  const jpeg = await make(3);
+  const png = await make(4);
+  const input = [...imageTurn('1', [jpeg, png]), ...imageTurn('2', [jpeg], 'custom_tool_call')];
+  const body = { ...payload, input, store: false };
+  const sent = [];
+  const fetchImpl = async (_, init) => {
+    sent.push(init);
+    return new Response('data: {"type":"response.completed"}\n\n', { headers: { 'content-type': 'text/event-stream' } });
+  };
+  const plain = await fixture(t, { fetchImpl });
+  const preview = await fixture(t, { fetchImpl, historyPreviews: true });
+  const both = await fixture(t, { fetchImpl, historyPreviews: true, upstreamGzip: true });
+  for (const [client, request] of [[plain, body], [preview, body],
+    [both, { ...body, input: [...input, ...imageTurn('3', [jpeg])] }]]) {
+    assert.match(await (await client.post(request)).text(), /response.completed/);
+  }
+  assert.deepEqual(sent[0].body, Buffer.from(JSON.stringify(body)));
+  assert.equal(sent[1].headers['content-encoding'], undefined);
+  const reduced = JSON.parse(sent[1].body);
+  assert.equal(sent[2].headers['content-encoding'], 'gzip');
+  const extended = JSON.parse(gunzipSync(sent[2].body));
+  assert.deepEqual(extended.input.slice(0, 3), reduced.input.slice(0, 3));
+  assert.deepEqual(extended.input.slice(-3), imageTurn('3', [jpeg]));
+  assert.deepEqual(extended.input[5].output[1], reduced.input[2].output[1]);
+  for (const [index, format] of [[1, 'jpeg'], [2, 'png']]) {
+    const part = reduced.input[2].output[index];
+    const [mime, encoded] = part.image_url.split(',');
+    assert.equal(mime, `data:image/${format};base64`);
+    const meta = await sharp(Buffer.from(encoded, 'base64')).metadata();
+    assert.deepEqual([meta.format, meta.width, meta.height, meta.hasAlpha], [format, 768, 576, format === 'png']);
+    const original = input[2].output[index].image_url;
+    assert.ok(part.image_url.length < original.length * 0.81);
+    part.image_url = original;
+  }
+  assert.deepEqual(reduced, body);
 });
 
 test('models and compaction use only fixed native paths; queries and other endpoints are rejected', async t => {

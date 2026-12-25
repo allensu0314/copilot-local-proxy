@@ -1,7 +1,7 @@
 # Local Copilot proxy
 
-A dependency-free Node HTTP service forwarding OpenAI Responses requests to
-`https://api.githubcopilot.com`. Native Responses models forward untouched to
+A Node HTTP service (no required npm dependencies) forwarding OpenAI Responses requests to
+`https://api.githubcopilot.com`. By default native Responses models forward untouched to
 `/responses`; `gemini-4-neon` (Gemini 4 Neon) is bridged to Copilot's
 `/chat/completions` endpoint so Codex can use it over `wire_api = "responses"`.
 The proxy itself needs no VS Code, nested coding agent, or external database.
@@ -327,6 +327,76 @@ Base URL: `http://127.0.0.1:39117/v1`. Supported routes:
 `POST /v1/responses/compact` (native Responses models only; requires upstream
 support). No WebSocket bridge or server-side tools.
 
+## Optional native Responses upload controls
+
+Both switches are **off by default**. Set either or both in the proxy worker's
+environment, not in a prompt, request header or Codex profile. Only `1` enables
+a switch. Apply changes on the next worker start; unset or set to `0` to revert.
+An existing scheduled task or user service does not inherit a new terminal's
+environment. For example, for a separately configured foreground worker:
+
+```powershell
+$env:COPILOT_PROXY_UPSTREAM_GZIP = '1'
+# The next two lines are only for optional lossy previews:
+npm install --no-save --package-lock=false --ignore-scripts sharp@0.35.6
+$env:COPILOT_PROXY_HISTORY_PREVIEWS = '1'
+npm start
+```
+
+For an installed Windows task, the optional, user-managed file
+`%LOCALAPPDATA%\CopilotProxy\upload.json` survives reinstalls. Use exactly
+these two keys with string values `"0"` or `"1"`; for gzip only:
+
+```json
+{"COPILOT_PROXY_UPSTREAM_GZIP":"1","COPILOT_PROXY_HISTORY_PREVIEWS":"0"}
+```
+
+The supervisor overrides only these two variables in the Node worker. Without
+the file, the inherited environment applies. From the installed checkout,
+when idle, run `node manage.mjs install --restart-only` (add `--port` for a
+nondefault port). This Windows-only mode checks settings, task ownership,
+worker and listener before restarting the existing task. It refuses open
+connections, does not reinstall, and never rewrites Codex or the task.
+Invalid settings stop the restart before the current task is touched. To
+disable both options even if inherited, set both values to `"0"` and repeat
+the idle restart. Confirm `/health` and the `listening` entry in `service.log`
+for the new PID and switches. For eligible requests with gzip enabled, the
+`request` entry reports `upstream_encoding`, `uncompressed_bytes` and
+`upstream_bytes` for the last attempt to receive upstream headers.
+
+Only stateless native `POST /v1/responses` requests with `store: false` and
+no previous response, conversation, background execution or non-identity
+content encoding qualify. The proxy still expects uncompressed client JSON.
+Compaction, model discovery, the Gemini bridge and its existing image policy
+are unaffected. Neither option enables remote storage, WebSockets, conversation
+tracking or a cross-request preview cache.
+
+- `COPILOT_PROXY_UPSTREAM_GZIP=1` uses asynchronous gzip (level 3) **after**
+  any previews. Requests below 16 KiB or saving less than 10% stay plain.
+  The transport sends the actual encoded length. Gzip preserves the JSON bytes
+  and adds no inference retry. On HTTP 415 (`copilot_gzip_rejected`), disable
+  it before retrying manually. Other upstream errors keep normal handling.
+  Compatibility can vary by endpoint/model. HTTP 413 may concern decoded
+  bytes; gzip cannot fix token limits, the local upload cap or every 413.
+- `COPILOT_PROXY_HISTORY_PREVIEWS=1` needs the optional `sharp` package above
+  in each release directory. If unavailable, images pass through with a
+  `history_previews_unavailable` log event. Only structured `input_image`
+  parts of matched function/custom tool outputs within a user turn qualify.
+  The newest tool-image turn stays intact, even during later text follow-ups.
+  Direct user images, URLs, files, explicit high/original detail, unsupported
+  formats and unpaired outputs are not rewritten. No image is removed.
+- Older inline single-frame PNG/JPEG images (192 KiB to 8 MiB, up to 16 MP,
+  longer side over 768 px) become aspect-preserving 768 px previews only if
+  at least 20% smaller. Alpha stays PNG; opaque images use JPEG quality 82
+  with 4:4:4 chroma. Processing is serial in memory, oldest first, with a
+  48 MiB / 96 MP per-request conversion budget. Excess or failed inputs stay
+  original. `history_previews` logs counts and URL bytes saved, never images.
+  Repeated conversion costs CPU. Downsampling can obscure small text or color
+  details; disable previews or supply the original again for detailed review.
+  Aging a turn into a preview can break a cached prompt prefix once; unchanged
+  older inputs use the same settings, not a sliding request-size target.
+  Codec/version changes can also affect the prefix. Cache hits are not guaranteed.
+
 ## Install / reinstall
 
 This Windows installer requires Node 22+, PowerShell 7, Windows Script Host,
@@ -379,8 +449,9 @@ debug logging. Same-user processes are within the trust boundary.
 Only IPv4 loopback is bound. Browser-origin and non-loopback Host requests
 are rejected, with no CORS permission. Only the fixed Copilot upstream is used,
 redirects are forbidden, and client headers are not forwarded. Requests are
-limited to 16 MiB, eight active operations, a 30-second upload, and ten minutes
-overall. Streaming uses backpressure and cancels upstream on client disconnect.
+limited to 128 MiB before optimization, eight active operations, a 30-second
+upload, and ten minutes overall. Streaming uses backpressure and cancels
+upstream on client disconnect.
 Upstream requests use Node's HTTP/1.1 `node:https` transport (per-request
 connections rather than Node 26's multiplexed HTTP/2 `fetch`, with active TCP
 keepalive, 15-second idle pool eviction, a 10-second connect timeout, and no

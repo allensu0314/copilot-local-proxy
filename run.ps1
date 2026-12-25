@@ -1,6 +1,7 @@
 param([switch]$StopWithLauncher)
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'windows-task.ps1')
 $launcher = $null
 $launcherExit = $null
 if ($StopWithLauncher) {
@@ -29,6 +30,11 @@ function Write-ProxyLog([string]$Line) {
     Add-Content -LiteralPath $log -Value $Line -Encoding UTF8
 }
 
+try { $uploadSettings = Read-ProxyUploadSettings $data }
+catch {
+    Write-ProxyLog '{"event":"startup_error","message":"Invalid upload.json; check the two upload switches."}'
+    throw
+}
 $ownsMutex = $false
 try {
     # A previous launcher may have just stopped and still be releasing its worker.
@@ -58,6 +64,9 @@ try {
         $worker.StartInfo.CreateNoWindow = $true
         $worker.StartInfo.RedirectStandardOutput = $true
         $worker.StartInfo.RedirectStandardError = $true
+        foreach ($key in $uploadSettings.Keys) {
+            $worker.StartInfo.Environment[$key] = $uploadSettings[$key]
+        }
         $workerStarted = $false
         try {
             $workerStarted = $worker.Start()

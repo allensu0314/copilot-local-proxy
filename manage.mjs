@@ -291,13 +291,19 @@ async function main() {
     const python = await findImagePython();
     await runInherited(python, ['-I', '-B', '-X', 'utf8', join(sourceDir, 'image', 'install.py'), ...args]);
   } else if (command === 'install') {
-    const { values } = parseArgs({ args, options: { port: { type: 'string', default: '39117' }, desktop: { type: 'boolean' }, 'no-service': { type: 'boolean' } } });
+    const { values } = parseArgs({ args, options: {
+      port: { type: 'string', default: '39117' }, desktop: { type: 'boolean' },
+      'no-service': { type: 'boolean' }, 'restart-only': { type: 'boolean' },
+    } });
     const port = Number(values.port);
     if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Port must be an integer from 1024 to 65535.');
     if (process.platform === 'win32') {
       if (values['no-service']) throw new Error('--no-service is for Linux/macOS; use install.ps1 on Windows.');
-      await runInherited('pwsh.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File', join(sourceDir, 'install.ps1'), '-Port', String(port), ...(values.desktop ? ['-Desktop'] : [])]);
+      await runInherited('pwsh.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File',
+        join(sourceDir, 'install.ps1'), '-Port', String(port), ...(values.desktop ? ['-Desktop'] : []),
+        ...(values['restart-only'] ? ['-RestartOnly'] : [])]);
     } else {
+      if (values['restart-only']) throw new Error('--restart-only requires an existing Windows scheduled task.');
       const { data } = await installPortable({ port, desktop: values.desktop, service: !values['no-service'] });
       console.log(`Installed: http://127.0.0.1:${port}/v1\nState and redacted logs: ${data}\nCodex: node manage.mjs codex`);
       if (values['no-service']) console.log('Run npm start in a separate terminal to start the service.');
@@ -308,7 +314,7 @@ async function main() {
     else { await uninstallPortable(); console.log('Removed the managed service, local key, and client integration. Logs and configuration backups are retained.'); }
   } else {
     if (command && !['help', '--help', '-h'].includes(command)) throw new Error(`Unknown command: ${command}`);
-    console.log('Usage: node manage.mjs install [--port 39117] [--desktop] [--no-service]\n' +
+    console.log('Usage: node manage.mjs install [--port 39117] [--desktop] [--no-service | --restart-only]\n' +
       '       node manage.mjs codex [Codex arguments]\n       node manage.mjs token\n       node manage.mjs uninstall\n' +
       '       node manage.mjs image <check|install> [--with-proxy]  (Windows)\n' +
       '       node manage.mjs image remove                       (Windows, MCP only)\n\n' +

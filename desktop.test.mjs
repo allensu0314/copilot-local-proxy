@@ -11,6 +11,69 @@ import { findExecutable, providerConfiguration } from './manage.mjs';
 
 const execute = promisify(execFile);
 
+test('Windows upload settings and restart-only preflight reject unsafe changes before touching the task',
+  { skip: process.platform !== 'win32' }, async t => {
+    const root = await mkdtemp(join(tmpdir(), 'proxy restart '));
+    t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
+    await execute(await findExecutable('pwsh.exe'), ['-NoProfile', '-NonInteractive', '-Command', `
+      $ErrorActionPreference = 'Stop'
+      $env:LOCALAPPDATA = $env:PROXY_TEST_ROOT
+      $env:USERPROFILE = $env:PROXY_TEST_ROOT
+      . .\\windows-task.ps1
+      $data = (New-Item -Type Directory (Join-Path $env:LOCALAPPDATA 'CopilotProxy')).FullName
+      $path = Join-Path $data 'upload.json'
+      if ((Read-ProxyUploadSettings $data).Count) { throw 'Overrode the environment without settings' }
+      $valid = '{"COPILOT_PROXY_UPSTREAM_GZIP":"1","COPILOT_PROXY_HISTORY_PREVIEWS":"0"}'
+      $valid | Set-Content -LiteralPath $path
+      $settings = Read-ProxyUploadSettings $data
+      if ($settings.COPILOT_PROXY_UPSTREAM_GZIP -ne '1' -or $settings.COPILOT_PROXY_HISTORY_PREVIEWS -ne '0') {
+          throw 'Unexpected settings'
+      }
+      $calls = [Collections.Generic.List[string]]::new()
+      $action = @{ WorkingDirectory = $PWD.Path; Execute = $proxyTaskLauncher
+          Arguments = $proxyTaskArguments + ' "' + (Join-Path $PSHOME 'pwsh.exe') + '"' }
+      function Get-ScheduledTask {
+          @{ Actions = @($action); State = 'Running'; TaskPath = '\\'; Principal = @{ UserId = $env:USERNAME } }
+      }
+      function Get-CimInstance {
+          @{ ExecutablePath = (Get-Command node.exe).Source; CommandLine = 'node "' + (Join-Path $PWD 'server.mjs') + '"' }
+      }
+      function Get-NetTCPConnection {
+          [pscustomobject]@{ State = 'Listen'; LocalAddress = '127.0.0.1'; OwningProcess = $owner }
+          if ($busy) { [pscustomobject]@{ State = 'Established' } }
+      }
+      function Stop-ScheduledTask { $calls.Add('stop') }
+      function Start-ScheduledTask { $calls.Add('start') }
+      function Register-ScheduledTask { throw 'Must not reinstall' }
+      function Expect-Rejection($expected) {
+          try { & .\\install.ps1 -RestartOnly } catch {
+              if ($_.Exception.Message -notlike $expected) { throw }
+              return
+          }
+          throw 'Expected rejection'
+      }
+      @{ sourceDir = $PWD.Path; port = 39117 } | ConvertTo-Json | Set-Content (Join-Path $data 'installation.json')
+      '123' | Set-Content (Join-Path $data 'worker.pid')
+      $owner = 123
+      foreach ($bad in @('{', '{}', $valid.Replace('"1"', '1'), $valid.Replace('"0"', '"yes"'),
+          $valid.Replace('{', '{"NODE_OPTIONS":"1",'), $valid.Replace('{', '{"COPILOT_PROXY_UPSTREAM_GZIP":"0",'))) {
+          $bad | Set-Content -LiteralPath $path
+          Expect-Rejection 'Invalid upload.json*'
+      }
+      $valid | Set-Content -LiteralPath $path
+      $busy = $true
+      Expect-Rejection 'Proxy connections*'
+      $busy = $false
+      $owner = 456
+      Expect-Rejection 'The managed worker*'
+      $owner = 123
+      & .\\install.ps1 -Desktop -RestartOnly
+      if (($calls -join ',') -ne 'stop,start' -or (Test-Path (Join-Path $env:USERPROFILE '.codex'))) {
+          throw 'Expected only one managed task restart'
+      }
+    `], { env: { ...process.env, PROXY_TEST_ROOT: root }, windowsHide: true, timeout: 15_000 });
+  });
+
 test('image preflight can recognize another managed checkout without giving this checkout ownership',
   { skip: process.platform !== 'win32' }, async () => {
     await execute(await findExecutable('pwsh.exe'), ['-NoProfile', '-NonInteractive', '-Command', `

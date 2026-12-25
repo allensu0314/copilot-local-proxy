@@ -61,6 +61,8 @@ test('runtime and command-backed local auth read configuration and keys at paths
 
 test('configured service starts without PowerShell or an environment bearer key', async t => {
   const { env, port } = await fixture(t);
+  env.COPILOT_PROXY_UPSTREAM_GZIP = '1';
+  env.COPILOT_PROXY_HISTORY_PREVIEWS = '0';
   const child = spawn(process.execPath, [resolve('server.mjs')], { env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   let output = '';
   let errors = '';
@@ -73,6 +75,10 @@ test('configured service starts without PowerShell or an environment bearer key'
     if (child.exitCode !== null || Date.now() > deadline) assert.fail(output + errors);
     await new Promise(resolveDelay => setTimeout(resolveDelay, 20));
   }
+  const listening = JSON.parse(output.trim().split('\n').find(line => line.includes('"event":"listening"')));
+  assert.equal(listening.pid, child.pid);
+  assert.equal(listening.upstream_gzip, true);
+  assert.equal(listening.history_previews, false);
   assert.deepEqual(await (await fetch(`http://127.0.0.1:${port}/health`)).json(), { service: 'copilot-proxy', status: 'ok' });
   assert.equal((await fetch(`http://127.0.0.1:${port}/v1/models`)).status, 401);
   assert.equal(output.includes(key), false);
